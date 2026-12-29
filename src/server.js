@@ -893,7 +893,7 @@ document.getElementById("passkey").addEventListener("click", async () => {
     const taskHtml = tasks.map((t) => '<div class="card">' +
         '<span class="chip">' + escapeHtml(STATUS_MARK[t.status] || t.status) + "</span>" +
         '<span class="chip">' + escapeHtml(PRIORITY_MARK[t.priority] || t.priority) + "</span>" +
-        (t.group ? '<span class="chip">group: ' + escapeHtml(t.group) + "</span>" : "") +
+        (t.group ? '<span class="chip">▸ group: ' + escapeHtml(t.group) + "</span>" : "") +
         (t.due ? '<span class="chip">due ' + escapeHtml(t.due) + "</span>" : "") +
         "<div>" + (t.content ? escapeHtml(t.content.title) : "\u25a3 encrypted content") + "</div>" +
         (t.content?.body ? '<div class="muted">' + escapeHtml(t.content.body) + "</div>" : "") +
@@ -1079,7 +1079,7 @@ async function refreshTasks() {
     const card = el("div", null, "card");
     card.append(el("span", statusMark[t.status] || t.status, "chip"),
       el("span", priorityMark[t.priority] || t.priority, "chip"));
-    if (t.group) card.append(el("span", "group: " + t.group, "chip"));
+    if (t.group) card.append(el("span", "▸ group: " + t.group, "chip"));
     if (t.due) card.append(el("span", "due " + t.due, "chip"));
     card.append(el("div", t.content ? t.content.title : "▣ encrypted content"));
     if (t.content && t.content.body) card.append(el("div", t.content.body, "muted"));
