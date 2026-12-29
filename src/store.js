@@ -13,8 +13,12 @@
 // an unencrypted instance (oz's config) uses the same code path with
 // encrypted:false and content stored as plaintext fields.
 
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import {
+  existsSync, readFileSync, writeFileSync, mkdirSync, renameSync,
+  openSync, fsyncSync, closeSync, copyFileSync, readdirSync, unlinkSync,
+  statSync,
+} from "node:fs";
+import { basename, dirname, join } from "node:path";
 import {
   generateInstanceKeyRaw,
   makePasscodeVerifier,
@@ -26,8 +30,14 @@ import {
 import { normalizeOverlay } from "./overlay.js";
 
 export class Store {
-  constructor({ path = null } = {}) {
+  // backup rotation: a throttled copy beside the store before overwrite,
+  // keep newest `backupKeep`. restore = stop unit, copy a backup over
+  // store.json, start unit (documented in README + docs/support.md).
+  constructor({ path = null, backupKeep = 5, backupThrottleMs = 5 * 60 * 1000 } = {}) {
     this.path = path;
+    this.backupKeep = backupKeep;
+    this.backupThrottleMs = backupThrottleMs;
+    this.lastBackupAt = 0;
     this.data = { version: 1, instances: {} };
     if (path && existsSync(path)) {
       const parsed = JSON.parse(readFileSync(path, "utf8"));
@@ -35,10 +45,45 @@ export class Store {
     }
   }
 
+  backupDir() {
+    return join(dirname(this.path), "backups");
+  }
+
+  rotateBackup(now = Date.now()) {
+    if (!this.path || !existsSync(this.path)) return null;
+    if (now - this.lastBackupAt < this.backupThrottleMs) return null;
+    const dir = this.backupDir();
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const stamp = new Date(now).toISOString().replaceAll(":", "-");
+    const dest = join(dir, `${basename(this.path)}.${stamp}.bak`);
+    copyFileSync(this.path, dest);
+    this.lastBackupAt = now;
+    const prefix = basename(this.path) + ".";
+    const backups = readdirSync(dir)
+      .filter((f) => f.startsWith(prefix) && f.endsWith(".bak"))
+      .sort();
+    for (const old of backups.slice(0, Math.max(0, backups.length - this.backupKeep))) {
+      try { unlinkSync(join(dir, old)); } catch { /* already gone */ }
+    }
+    return dest;
+  }
+
+  // atomic write: tmp file in the same directory, fsync, rename, fsync dir.
+  // a crash mid-save leaves either the old store or the new one, never a
+  // torn file. mode 600: the store holds verifiers + token hashes.
   save() {
     if (!this.path) return;
     mkdirSync(dirname(this.path), { recursive: true });
-    writeFileSync(this.path, JSON.stringify(this.data, null, 2));
+    this.rotateBackup();
+    const tmp = `${this.path}.tmp-${process.pid}`;
+    writeFileSync(tmp, JSON.stringify(this.data, null, 2), { mode: 0o600 });
+    const fd = openSync(tmp, "r");
+    try { fsyncSync(fd); } finally { closeSync(fd); }
+    renameSync(tmp, this.path);
+    try {
+      const dfd = openSync(dirname(this.path), "r");
+      try { fsyncSync(dfd); } finally { closeSync(dfd); }
+    } catch { /* directory fsync unsupported on some filesystems */ }
   }
 
   // exact bytes the host holds; tests inspect this for plaintext/key leaks.

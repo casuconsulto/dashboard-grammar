@@ -36,6 +36,7 @@ export const MCP_TOOLS = [
   { name: "list_overlay", class: "wiring", description: "list this instance's overlay components (declarative, tenant-namespaced)", inputSchema: obj() },
   { name: "add_overlay_component", class: "wiring", description: "add a declarative overlay component in this tenant's namespace delegating to a global component; never code, never shadowing a global", inputSchema: obj({ component: { type: "object" } }, ["component"]) },
   { name: "remove_overlay_component", class: "wiring", description: "remove an overlay component by id (refused while units use it)", inputSchema: obj({ componentId: str }, ["componentId"]) },
+  { name: "list_providers", class: "wiring", description: "list data providers, content types they produce, scope, and this instance's provider state (credential refs only, never secrets)", inputSchema: obj() },
   // task class
   { name: "task_create", class: "task", description: "create a task; content is encrypted at rest on encrypted instances", inputSchema: obj({ title: str, body: str, notes: str, status: str, priority: str, due: str, group: str }) },
   { name: "task_list", class: "task", description: "list tasks; encrypted instances return ciphertext + metadata", inputSchema: obj() },

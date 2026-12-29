@@ -1,7 +1,8 @@
 // dashboard grammar: rendered 390px audit.
 //
 // headless chrome at 390x844 against a locally seeded synthetic store:
-// login page, demo dashboard+builder, oz parity dashboard+builder.
+// login page, demo dashboard + builder, oz parity dashboard + builder,
+// and the public /view/oz (public view flipped on in the audit store).
 // asserts programmatically, per page:
 // - no horizontal overflow: document/body scrollWidth <= 390 and no
 //   visible element extends past the right edge (overflow = 0).
@@ -145,6 +146,8 @@ export async function runAudit({ chromeBin = findChrome() } = {}) {
   if (!chromeBin) return { ok: false, error: "no chrome binary found (set CHROME_BIN)", pages: [] };
   const store = new Store();
   await seedDemo(store);
+  const oz = store.getByUsername("oz");
+  if (oz) oz.publicView = true; // audit-only: exercise /view/oz at 390px
   const app = await createApp({ store });
   const server = Bun.serve({ port: 0, fetch: app.fetch });
   const base = `http://127.0.0.1:${server.port}`;
@@ -175,8 +178,8 @@ export async function runAudit({ chromeBin = findChrome() } = {}) {
     if (login.usernameAutocomplete !== "username") login.findings.push("username autocomplete missing"), login.ok = false;
     if (login.passcodeAutocomplete !== "current-password") login.findings.push("passcode autocomplete missing"), login.ok = false;
 
-    for (const [name, creds] of [["demo dashboard+builder", DEMO_CREDENTIALS.demo],
-                                 ["oz parity dashboard+builder", DEMO_CREDENTIALS.oz]]) {
+    for (const [name, creds] of [["demo", DEMO_CREDENTIALS.demo],
+                                 ["oz parity", DEMO_CREDENTIALS.oz]]) {
       const res = await fetch(`${base}/login`, {
         method: "POST", headers: { "content-type": "application/json" },
         body: JSON.stringify(creds),
@@ -185,8 +188,10 @@ export async function runAudit({ chromeBin = findChrome() } = {}) {
       const cookie = (res.headers.get("set-cookie") || "").split(";")[0];
       const [cookieName, cookieValue] = cookie.split(/=(.*)/s).slice(0, 2);
       await cdp.call("Network.setCookie", { name: cookieName, value: cookieValue, url: base });
-      await auditPage(name, "/");
+      await auditPage(`${name} dashboard`, "/");
+      await auditPage(`${name} builder`, "/builder");
     }
+    await auditPage("public view oz", "/view/oz");
   } finally {
     proc.kill();
     server.stop(true);

@@ -40,7 +40,9 @@
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { Store, provisionInstance, audit, isTokenExpired, resolveTokenExpiry } from "./store.js";
 import {
+  makePasscodeVerifier,
   verifyPasscode,
+  wrapInstanceKeyForPasscode,
   unwrapInstanceKeyWithPasscode,
   encryptContent,
   decryptContent,
@@ -51,6 +53,10 @@ import {
   b64encode,
 } from "./crypto.js";
 import { handleMcp } from "./mcp.js";
+import {
+  PROVIDERS, listProviders, providerForBinding, providerState,
+  resolveBindings, scrubPublic, validateBindings,
+} from "./providers.js";
 import { hydrateOverlay, normalizeOverlay, validateOverlayEntry } from "./overlay.js";
 import {
   PASSKEY_ALGS,
@@ -277,7 +283,7 @@ const PRIORITY_MARK = { high: "▲ high", normal: "● normal", low: "▽ low" }
 
 // ---------- app ----------
 
-export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_PATH, grammar = null, rpId = null, origin = null } = {}) {
+export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_PATH, grammar = null, rpId = null, origin = null, env = process.env, fetchImpl = fetch } = {}) {
   const core = await loadGrammar(grammar);
   const sessions = new Map(); // id -> {instanceId, instanceKeyRaw, expiresAt}
   const loginFails = new Map(); // username -> {count, until}
@@ -287,12 +293,25 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
   // per-host rp: the property host is the rp id. a configured rp id is
   // honored only as a registrable suffix of the request host. origin
   // allowlist is our own origin (configured, else the request's).
-  function rpIdFor(url) {
-    if (rpId && (url.hostname === rpId || url.hostname.endsWith("." + rpId))) return rpId;
-    return url.hostname;
+  // behind caddy the app sees http on loopback; the public scheme/host
+  // arrive as x-forwarded-proto / x-forwarded-host. Secure cookies, og
+  // urls, and passkey origin/rp all derive from the forwarded values
+  // (configured origin/rpId still win when set).
+  function forwarded(req, url) {
+    const proto = (req?.headers.get("x-forwarded-proto") || "").split(",")[0].trim()
+      || url.protocol.replace(":", "");
+    const host = (req?.headers.get("x-forwarded-host") || "").split(",")[0].trim()
+      || req?.headers.get("host") || url.host;
+    return { proto, host, hostname: host.split(":")[0],
+      origin: `${proto}://${host}` };
   }
-  function originFor(url) {
-    return origin || url.origin;
+  function rpIdFor(url, req = null) {
+    const hostname = req ? forwarded(req, url).hostname : url.hostname;
+    if (rpId && (hostname === rpId || hostname.endsWith("." + rpId))) return rpId;
+    return hostname;
+  }
+  function originFor(url, req = null) {
+    return origin || (req ? forwarded(req, url).origin : url.origin);
   }
   function issueChallenge({ purpose, instanceId = null, sessionId = null }) {
     const now = Date.now();
@@ -324,8 +343,8 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
     });
     return sessionId;
   }
-  function sessionCookie(url, sessionId) {
-    const secure = url.protocol === "https:" ? "; Secure" : "";
+  function sessionCookie(url, sessionId, req = null) {
+    const secure = originFor(url, req).startsWith("https://") ? "; Secure" : "";
     return `${SESSION_COOKIE}=${encodeURIComponent(sessionId)}; Path=/; HttpOnly; SameSite=Lax${secure}`;
   }
 
@@ -513,6 +532,10 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
   function setDoc(actor, doc, action) {
     const check = validateDoc(core, doc, actor.instance);
     if (!check.ok) throw new Error(`invalid grammar doc: ${check.errors.join("; ")}`);
+    // provider binding validation: add_unit/set_binding/import all land
+    // here; a binding whose provider is not ready fails loud naming the
+    // provider + state (degraded is allowed, renders stale-marked).
+    validateBindings(actor.instance, doc, env);
     actor.instance.grammarDoc = doc;
     record(actor, action, { unitCount: unitsOf(doc).length });
     return doc;
@@ -749,6 +772,11 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
       tokenCount: instance.tokens.filter((t) => !t.revokedAt && !isTokenExpired(t)).length,
       expiredTokenCount: instance.tokens.filter((t) => !t.revokedAt && isTokenExpired(t)).length,
       passkeyCount: (instance.passkeys || []).length,
+      providers: listProviders(instance, env).map((p) => ({
+        id: p.id, scope: p.scope, state: p.instance.state,
+        health: p.instance.health, cacheWatermark: p.instance.cacheWatermark,
+      })),
+      authBridgeEnabled: Boolean(instance.authBridge?.enabled),
       auditCount: instance.audit.length,
       grammarCorePresent: core.present,
       actor: actorName(actor),
@@ -776,6 +804,7 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
         return { source, text: text.slice(0, 20000) };
       },
       diagnostics: async () => diagnostics(actor),
+      list_providers: async () => ({ providers: listProviders(actor.instance, env) }),
       support_propose: async ({ title, body }) => {
         const instance = actor.instance;
         instance.supportProposals = instance.supportProposals || [];
@@ -980,21 +1009,84 @@ document.getElementById("passkey").addEventListener("click", async () => {
     return data;
   }
 
-  async function renderSection(instance, tasks) {
-    const fn = core.render.renderDashboard || core.grammar.renderDashboard;
-    if (typeof fn === "function" && instance.grammarDoc?.panes) {
-      try {
-        const out = await fn(structuredClone(instance.grammarDoc), dataByBinding(instance, tasks), overlayMap(core, instance));
-        if (typeof out === "string" && out) return out;
-      } catch { /* fall back to listing; validation errors surface in builder ops */ }
-    }
-    return fallbackRender(instance, tasks);
+  function providerHealth(instance, providerId, health, state) {
+    instance.providers = instance.providers || {};
+    const cur = instance.providers[providerId] || {};
+    const changed = cur.state !== state || cur.health?.ok !== health.ok;
+    cur.health = health;
+    if (cur.state !== "revoked") cur.state = state;
+    if (health.ok) cur.cacheWatermark = health.at;
+    instance.providers[providerId] = cur;
+    if (changed) store.save();
   }
 
+  // provider-aware render: bindings resolve through src/providers.js
+  // (local tasks + dashboard feed public/authed by audience). stale and
+  // error states render as visible words above the units — never a
+  // silent empty, never a silent fallback listing. public audience:
+  // authed-scope units are dropped from the doc before render and their
+  // provider is never fetched.
+  async function renderSection(instance, tasks, audience = "authed") {
+    const fn = core.render.renderDashboard || core.grammar.renderDashboard;
+    if (typeof fn !== "function" || !instance.grammarDoc?.panes) {
+      return `<p class="error">◆ dashboard renderer unavailable — grammar core not loaded</p>` +
+        fallbackRender(instance, tasks);
+    }
+    const doc = structuredClone(instance.grammarDoc);
+    if (audience === "public") {
+      for (const pane of doc.panes) {
+        pane.units = pane.units.filter((u) => providerForBinding(u.binding, "public"));
+      }
+    }
+    const { data, meta } = await resolveBindings(instance, doc, {
+      audience,
+      localData: dataByBinding(instance, tasks),
+      env, fetchImpl,
+      onHealth: (pid, health, state) => providerHealth(instance, pid, health, state),
+    });
+    const words = Object.entries(meta)
+      .filter(([, m]) => m.error || m.stale)
+      .map(([binding, m]) =>
+        `<p class="error">◆ ${escapeHtml(binding)}: ${escapeHtml(m.error || `provider "${m.provider}" is ${m.state}; data may be stale`)}</p>`)
+      .join("");
+    let rendered;
+    try {
+      rendered = await fn(doc, data, overlayMap(core, instance));
+      if (typeof rendered !== "string" || !rendered) throw new Error("renderer returned nothing");
+    } catch (err) {
+      return words + `<p class="error">◆ dashboard render failed: ${escapeHtml(String(err?.message || err))}</p>`;
+    }
+    // dispatch parity (authed only): group items carry their task id and
+    // get an instruction form; submission + status poll are session-gated
+    // routes below. no check-off: canonical has none, none invented here.
+    let dispatch = "";
+    if (audience === "authed") {
+      const items = [...(data["groups:needs-you"] || []), ...(data["groups:still-on-board"] || [])]
+        .filter((r) => r.taskId);
+      if (items.length) {
+        dispatch = `<section id="dispatch"><h2>dispatch</h2>` + items.map((r) => `
+<div class="card">
+<strong>${escapeHtml(r.title)}</strong>
+<span class="chip">▸ ${escapeHtml(r.group || "")}</span>
+${r.dispatch_state ? `<span class="chip">■ dispatch: ${escapeHtml(r.dispatch_state)}</span>` : ""}
+${r.request ? `<div class="muted">${escapeHtml(r.request)}</div>` : ""}
+<form class="dispatch-form" data-task-id="${escapeHtml(r.taskId)}">
+<label>instruction for tacitus<input name="instruction" required maxlength="2000"></label>
+<p><button type="submit">dispatch</button>
+<button type="button" class="dispatch-status">status</button></p>
+<p class="dispatch-msg muted" role="status"></p>
+</form></div>`).join("") + `</section>`;
+      }
+    }
+    return words + rendered + dispatch;
+  }
+
+  // clean dashboard page: units + dispatch only. builder lives at
+  // /builder (session-gated) so the dashboard surface stays a dashboard.
   async function dashboardPage(actor, origin = "") {
     const instance = actor.instance;
     const tasks = await listTasks(actor);
-    const rendered = await renderSection(instance, tasks);
+    const rendered = await renderSection(instance, tasks, "authed");
     return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -1006,8 +1098,89 @@ ${ogHead(origin, "dashboard grammar", "a dashboard is a document: units, builder
 <p>
 <span class="chip">${instance.encrypted ? "▣ encrypted" : "□ unencrypted"}</span>
 <span class="chip">${instance.publicView ? "◎ public view on" : "◉ public view off"}</span>
+<a class="chip" href="/builder">▦ builder</a>
+${instance.publicView ? `<a class="chip" href="/view/${escapeHtml(instance.username)}">◎ public view</a>` : ""}
 </p>
 <section id="dashboard">${rendered}</section>
+<form method="post" action="/logout"><p><button type="submit">log out</button></p></form>
+<script>
+const searchInput = document.querySelector("[data-search-input]");
+if (searchInput) searchInput.addEventListener("input", () => {
+  const q = searchInput.value.trim().toLowerCase();
+  for (const unit of document.querySelectorAll(".dg-unit")) {
+    let visible = 0;
+    for (const row of unit.querySelectorAll("[data-search-item]")) {
+      const hit = !q || (row.getAttribute("data-search") || "").includes(q);
+      row.style.display = hit ? "" : "none";
+      if (hit) visible++;
+    }
+    const noResults = unit.querySelector("[data-no-results]");
+    if (noResults) noResults.hidden = !(q && visible === 0);
+  }
+});
+for (const form of document.querySelectorAll(".dispatch-form")) {
+  const msg = form.querySelector(".dispatch-msg");
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const instruction = form.querySelector("[name=instruction]").value.trim();
+    if (!instruction) return;
+    msg.textContent = "dispatching…";
+    try {
+      const res = await fetch("/api/dispatch", {method: "POST",
+        headers: {"content-type": "application/json"},
+        body: JSON.stringify({task_id: form.dataset.taskId, instruction})});
+      const data = await res.json().catch(() => ({}));
+      msg.textContent = res.ok ? "dispatched — status button polls the result"
+        : "dispatch failed: " + (data.error || res.status);
+    } catch { msg.textContent = "dispatch failed: network"; }
+  });
+  form.querySelector(".dispatch-status").addEventListener("click", async () => {
+    try {
+      const res = await fetch("/api/dispatch-status?task_id=" + encodeURIComponent(form.dataset.taskId));
+      const data = await res.json().catch(() => ({}));
+      const d = data.dispatch || {};
+      msg.textContent = res.ok
+        ? "dispatch state: " + (d.state || "none") + (d.report ? " — " + d.report : "")
+        : "status failed: " + (data.error || res.status);
+    } catch { msg.textContent = "status failed: network"; }
+  });
+}
+</script>
+</main></body></html>`;
+  }
+
+  async function builderPage(actor, origin = "") {
+    const instance = actor.instance;
+    const tasks = await listTasks(actor);
+    const rendered = await renderSection(instance, tasks, "authed");
+    return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtml(instance.username)} builder</title>
+${ogHead(origin, "dashboard grammar", "a dashboard is a document: units, builder, templates, mcp, split-field encryption.")}
+<style>${css}</style></head>
+<body><main>
+<h1>${escapeHtml(instance.username)} builder</h1>
+<p>
+<span class="chip">${instance.encrypted ? "▣ encrypted" : "□ unencrypted"}</span>
+<span class="chip">${instance.publicView ? "◎ public view on" : "◉ public view off"}</span>
+<a class="chip" href="/">▸ dashboard</a>
+</p>
+<section id="dashboard">${rendered}</section>
+
+<h2>providers</h2>
+<p class="muted">data sources for unit bindings. credentials are references only
+(server-env name, oauth/vault/passkey ceremony) — never paste a password or token here.</p>
+<div id="provider-list"></div>
+
+<h2>account</h2>
+<form id="change-passcode-form">
+<label for="new-passcode">new passcode (sets the local verifier)</label>
+<input id="new-passcode" name="passcode" type="password" autocomplete="new-password" required minlength="8">
+<p><button type="submit">change passcode</button></p>
+</form>
+<label><input id="auth-bridge" type="checkbox" style="width:auto;min-height:auto" ${instance.authBridge?.enabled ? "checked" : ""}>
+auth bridge on (existing dashboard passcode also logs in here)</label>
 
 <h2>add task</h2>
 <form id="task-form">
@@ -1358,15 +1531,67 @@ document.getElementById("overlay-add").addEventListener("click", async () => {
     msg("overlay component added"); refreshOverlay(); refreshBuilder(); refreshAudit();
   } catch (err) { msg(String(err.message || err)); }
 });
-refreshTasks(); refreshBuilder(); refreshTokens(); refreshPasskeys(); refreshAudit(); refreshOverlay();
+async function refreshProviders() {
+  const {providers} = await api("/api/providers");
+  const list = document.getElementById("provider-list");
+  list.replaceChildren(...providers.map((p) => {
+    const card = el("div", null, "card");
+    const st = p.instance || {};
+    card.append(el("strong", p.id),
+      el("span", "▸ scope: " + p.scope, "chip"),
+      el("span", (st.state === "ready" ? "● " : st.state === "degraded" ? "◆ " : "▲ ") + st.state, "chip"),
+      el("span", "auth: " + p.authClass, "chip"));
+    card.append(el("div", "produces: " + p.produces.join(", "), "muted"));
+    card.append(el("div", p.provenance, "muted"));
+    if (st.credentialRef) card.append(el("div",
+      "credential ref: " + st.credentialRef.kind + " / " + st.credentialRef.ref, "muted"));
+    if (st.health && st.health.reason) card.append(el("div", "health: " + st.health.reason, "muted"));
+    if (p.authClass !== "none") {
+      const ref = el("input");
+      ref.value = st.credentialRef && st.credentialRef.kind === "server-env" ? st.credentialRef.ref : "";
+      ref.placeholder = "server-env var name, e.g. DASHBOARD_PRODUCER_TOKEN";
+      ref.setAttribute("aria-label", "server-env credential ref for " + p.id);
+      const setup = el("button", "set up (server-env ref)");
+      setup.addEventListener("click", async () => {
+        try {
+          await api("/api/providers/" + encodeURIComponent(p.id) + "/setup", {method: "POST",
+            body: JSON.stringify({credentialRef: {kind: "server-env", ref: ref.value.trim()},
+              consentScope: p.scope})});
+          msg("provider " + p.id + " set up"); refreshProviders(); refreshAudit();
+        } catch (err) { msg(String(err.message || err)); }
+      });
+      card.append(ref, setup);
+    }
+    return card;
+  }));
+}
+document.getElementById("change-passcode-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const passcode = document.getElementById("new-passcode").value;
+  try {
+    await api("/api/change-passcode", {method: "POST", body: JSON.stringify({passcode})});
+    event.target.reset(); msg("passcode changed — local verifier set"); refreshAudit();
+  } catch (err) { msg(String(err.message || err)); }
+});
+document.getElementById("auth-bridge").addEventListener("change", async (event) => {
+  try {
+    await api("/api/auth-bridge", {method: "POST",
+      body: JSON.stringify({enabled: event.target.checked})});
+    msg(event.target.checked ? "auth bridge on" : "auth bridge off"); refreshAudit();
+  } catch (err) { msg(String(err.message || err)); }
+});
+refreshTasks(); refreshBuilder(); refreshTokens(); refreshPasskeys(); refreshAudit(); refreshOverlay(); refreshProviders();
 </script>
 </main></body></html>`;
   }
 
   async function publicPage(instance, origin = "") {
-    const tasks = await Promise.all(instance.tasks.map((row) =>
-      presentTask(instance, row, { includeCipher: false })));
-    const rendered = await renderSection(instance, tasks);
+    // metadata only: content is stripped before render so a local-tasks
+    // binding on a public doc can show counts/status, never titles.
+    const tasks = (await Promise.all(instance.tasks.map((row) =>
+      presentTask(instance, row, { includeCipher: false }))))
+      .map(({ content, contentCipher, ...meta }) => meta);
+    const rendered = await renderSection(instance, tasks, "public");
     return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -1405,7 +1630,7 @@ ${rendered}
         return new Response(readFileSync(OG_IMAGE_PATH),
           { headers: { "content-type": "image/png", "cache-control": "public, max-age=86400" } });
       }
-      if (path === "/login" && method === "GET") return html(loginPage("", url.origin));
+      if (path === "/login" && method === "GET") return html(loginPage("", originFor(url, req)));
 
       if (path === "/login" && method === "POST") {
         const body = await readBody(req);
@@ -1416,7 +1641,28 @@ ${rendered}
           return json({ error: "too many failed logins, wait a bit" }, 429);
         }
         const instance = store.getByUsername(username);
-        const ok = instance && await verifyPasscode(passcode, instance.passcodeVerifier);
+        let ok = instance && await verifyPasscode(passcode, instance.passcodeVerifier);
+        let viaBridge = false;
+        // auth bridge (no-lockout): when the local verifier fails and the
+        // instance has a bridge configured, verify server-side against the
+        // existing dashboard api. same rate limit as local login (the
+        // failure counter below covers bridge failures too). unencrypted
+        // instances only — a bridge cannot unwrap an instance key.
+        if (!ok && instance && !instance.encrypted && instance.authBridge?.enabled
+            && instance.authBridge.url) {
+          try {
+            const bridgeRes = await fetchImpl(instance.authBridge.url, {
+              method: "POST",
+              headers: { "content-type": "application/json",
+                ...(instance.authBridge.hostHeader
+                  ? { host: instance.authBridge.hostHeader } : {}) },
+              body: JSON.stringify({ passcode }),
+              signal: AbortSignal.timeout(5000),
+            });
+            ok = bridgeRes.ok;
+            viaBridge = ok;
+          } catch { ok = false; }
+        }
         if (!ok) {
           const entry = fail || { count: 0, until: 0 };
           entry.count += 1;
@@ -1426,7 +1672,7 @@ ${rendered}
           if ((req.headers.get("content-type") || "").includes("application/json")) {
             return json({ error: "wrong username or passcode" }, 401);
           }
-          return html(loginPage("wrong username or passcode", url.origin), 401);
+          return html(loginPage("wrong username or passcode", originFor(url, req)), 401);
         }
         loginFails.delete(username.toLowerCase());
         let instanceKeyRaw = null;
@@ -1434,9 +1680,9 @@ ${rendered}
           instanceKeyRaw = await unwrapInstanceKeyWithPasscode(instance.wrappedKeys.passphrase, passcode);
         }
         const sessionId = makeSession(instance, instanceKeyRaw);
-        audit(instance, "session", "login.success", {});
+        audit(instance, "session", viaBridge ? "login.bridge.success" : "login.success", {});
         store.save();
-        const cookie = sessionCookie(url, sessionId);
+        const cookie = sessionCookie(url, sessionId, req);
         if ((req.headers.get("content-type") || "").includes("application/json")) {
           return json({ ok: true, instanceId: instance.id, username: instance.username }, 200, { "set-cookie": cookie });
         }
@@ -1464,7 +1710,7 @@ ${rendered}
         const challenge = issueChallenge({ purpose: "login", instanceId: instance?.id || null });
         return json({
           challenge,
-          rp: { name: "dashboard", id: rpIdFor(url) },
+          rp: { name: "dashboard", id: rpIdFor(url, req) },
           user: {
             id: b64urlEncode(new TextEncoder().encode(instance?.id || username || "tenant")),
             name: username,
@@ -1499,7 +1745,7 @@ ${rendered}
         });
         return json({
           challenge,
-          rp: { name: "dashboard", id: rpIdFor(url) },
+          rp: { name: "dashboard", id: rpIdFor(url, req) },
           user: {
             id: b64urlEncode(new TextEncoder().encode(instance.id)),
             name: instance.username,
@@ -1544,8 +1790,8 @@ ${rendered}
         try {
           record = await verifyRegistration(credential, {
             expectedChallenge: challengeOf(credential),
-            expectedOrigin: originFor(url),
-            rpId: rpIdFor(url),
+            expectedOrigin: originFor(url, req),
+            rpId: rpIdFor(url, req),
           });
         } catch (err) {
           return refuse(String(err?.message || err), 401);
@@ -1607,8 +1853,8 @@ ${rendered}
         try {
           verified = await verifyAssertion(stored, credential, {
             expectedChallenge: challengeOf(credential),
-            expectedOrigin: originFor(url),
-            rpId: rpIdFor(url),
+            expectedOrigin: originFor(url, req),
+            rpId: rpIdFor(url, req),
           });
         } catch (err) {
           return refuse(String(err?.message || err));
@@ -1625,7 +1871,7 @@ ${rendered}
           instanceId: instance.id,
           username: instance.username,
           keyLocked: Boolean(instance.encrypted),
-        }, 200, { "set-cookie": sessionCookie(url, sessionId) });
+        }, 200, { "set-cookie": sessionCookie(url, sessionId, req) });
       }
 
       if (path === "/api/passkeys" && method === "GET") {
@@ -1661,13 +1907,19 @@ ${rendered}
 <style>${css}</style></head><body><main><h1>not public</h1>
 <p>this dashboard does not have a public view turned on.</p></main></body></html>`, 404);
         }
-        return html(await publicPage(instance, url.origin));
+        return html(await publicPage(instance, originFor(url, req)));
       }
 
       if (path === "/" && method === "GET") {
         const actor = await resolveActor(req);
-        if (!actor || actor.kind !== "session") return html(loginPage("", url.origin));
-        return html(await dashboardPage(actor, url.origin));
+        if (!actor || actor.kind !== "session") return html(loginPage("", originFor(url, req)));
+        return html(await dashboardPage(actor, originFor(url, req)));
+      }
+
+      if (path === "/builder" && method === "GET") {
+        const actor = await resolveActor(req);
+        if (!actor || actor.kind !== "session") return html(loginPage("", originFor(url, req)), 401);
+        return html(await builderPage(actor, originFor(url, req)));
       }
 
       // everything below needs an actor
@@ -1943,6 +2195,171 @@ ${rendered}
         return json({ publicView: actor.instance.publicView, viewPath: `/view/${actor.instance.id}` });
       }
 
+      if (path === "/api/providers" && method === "GET") {
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId });
+        if (denied) return denied;
+        return json({ providers: listProviders(actor.instance, env) });
+      }
+      const providerSetupMatch = path.match(/^\/api\/providers\/([^/]+)\/setup$/);
+      if (providerSetupMatch && method === "POST") {
+        // session-only credential-ref ingestion. refs only: a raw secret,
+        // username, or password in the body is refused, never stored.
+        const body = await readBody(req);
+        const denied = guard(actor, { namedInstanceId: body.instanceId || namedInstanceId });
+        if (denied) return denied;
+        const providerId = decodeURIComponent(providerSetupMatch[1]);
+        const provider = PROVIDERS[providerId];
+        if (!provider) return json({ error: `unknown provider "${providerId}"` }, 404);
+        for (const k of Object.keys(body)) {
+          if (/password|passcode|secret|token|username/i.test(k)) {
+            return json({ error: `refusing "${k}": provider setup takes credential refs only, never raw secrets` }, 400);
+          }
+        }
+        const ref = body.credentialRef || {};
+        const kinds = ["server-env", "oauth", "vault", "passkey-ceremony"];
+        if (!kinds.includes(ref.kind) || typeof ref.ref !== "string" || !ref.ref) {
+          return json({ error: `credentialRef {kind: ${kinds.join("|")}, ref} is required` }, 400);
+        }
+        if (ref.kind === "server-env" && !/^[A-Z][A-Z0-9_]*$/.test(ref.ref)) {
+          return json({ error: "server-env ref must be an env var name (A-Z, 0-9, _)" }, 400);
+        }
+        if (ref.kind !== "server-env" && !/^[A-Za-z0-9_.\-:/]+$/.test(ref.ref)) {
+          return json({ error: "credential ref must be a non-secret identifier" }, 400);
+        }
+        const config = {};
+        for (const [k, v] of Object.entries(body.config || {})) {
+          if (!["feedUrl", "hostHeader"].includes(k) || typeof v !== "string") {
+            return json({ error: `config "${k}" is not a declared non-secret param` }, 400);
+          }
+          if (k === "feedUrl") {
+            let parsed;
+            try { parsed = new URL(v); } catch { return json({ error: "feedUrl must be a url" }, 400); }
+            if (parsed.username || parsed.password) {
+              return json({ error: "feedUrl must not carry credentials" }, 400);
+            }
+          }
+          config[k] = v;
+        }
+        const prior = actor.instance.providers?.[providerId] || {};
+        // oauth/vault/passkey ceremonies are honest stubs in this slice:
+        // the ref is recorded, state stays needs-credentials until the
+        // ceremony lands. server-env is ready when the env ref is present.
+        const state = ref.kind === "server-env"
+          ? (env[ref.ref] ? "ready" : "needs-credentials")
+          : "needs-credentials";
+        actor.instance.providers = actor.instance.providers || {};
+        actor.instance.providers[providerId] = {
+          state,
+          credentialRef: { kind: ref.kind, ref: ref.ref },
+          config: { ...(prior.config || {}), ...config },
+          consentScope: body.consentScope || provider.scope,
+          health: { ok: state === "ready",
+            reason: state === "ready" ? "server-env ref present"
+              : ref.kind === "server-env" ? `env ref ${ref.ref} not present on host`
+              : `${ref.kind} ceremony not implemented yet; ref recorded` },
+          cacheWatermark: prior.cacheWatermark || null,
+        };
+        record(actor, "provider.setup", { provider: providerId, kind: ref.kind, state });
+        return json({ provider: providerId, state,
+          instance: providerState(actor.instance, providerId, env) });
+      }
+
+      if (path === "/api/change-passcode" && method === "POST") {
+        const body = await readBody(req);
+        const denied = guard(actor, { namedInstanceId: body.instanceId || namedInstanceId });
+        if (denied) return denied;
+        const passcode = String(body.passcode || "");
+        if (passcode.length < 8) return json({ error: "passcode must be at least 8 characters" }, 400);
+        if (actor.instance.encrypted) {
+          const key = actor.session.instanceKeyRaw;
+          if (!key) return json({ error: "log in with your passcode first so the instance key can be re-wrapped" }, 409);
+          actor.instance.wrappedKeys.passphrase =
+            await wrapInstanceKeyForPasscode(key, passcode);
+        }
+        actor.instance.passcodeVerifier = await makePasscodeVerifier(passcode);
+        record(actor, "passcode.change", {});
+        return json({ ok: true });
+      }
+
+      if (path === "/api/auth-bridge" && method === "POST") {
+        const body = await readBody(req);
+        const denied = guard(actor, { namedInstanceId: body.instanceId || namedInstanceId });
+        if (denied) return denied;
+        if (!actor.instance.authBridge) {
+          return json({ error: "no auth bridge configured on this instance" }, 400);
+        }
+        actor.instance.authBridge.enabled = Boolean(body.enabled);
+        record(actor, "auth_bridge.set", { enabled: actor.instance.authBridge.enabled });
+        return json({ ok: true, enabled: actor.instance.authBridge.enabled });
+      }
+
+      // dispatch parity: session-gated proxy to the tasks api with the
+      // bridge/read credential refs from this host's env file. audit
+      // carries task id + instruction length, never the instruction.
+      if (path === "/api/dispatch" && method === "POST") {
+        const body = await readBody(req);
+        const denied = guard(actor, { namedInstanceId: body.instanceId || namedInstanceId });
+        if (denied) return denied;
+        const bridge = env.TASKS_BRIDGE_TOKEN || "";
+        if (!bridge) return json({ error: "dispatch not configured" }, 503);
+        const taskId = body.task_id;
+        if (typeof taskId !== "string" || !/^[a-z0-9][a-z0-9\-_]*$/.test(taskId)) {
+          return json({ error: "invalid task_id" }, 400);
+        }
+        const instruction = body.instruction;
+        if (typeof instruction !== "string" || !instruction || instruction.length > 2000) {
+          return json({ error: "instruction required, max 2000 chars" }, 400);
+        }
+        let upstream;
+        try {
+          upstream = await fetchImpl(`https://api.casuconsulto.click/tasks/${taskId}/dispatch`, {
+            method: "POST",
+            headers: { authorization: `Bearer ${bridge}`, "content-type": "application/json" },
+            body: JSON.stringify({ instruction }),
+            signal: AbortSignal.timeout(10000),
+          });
+        } catch {
+          record(actor, "dispatch.failed", { taskId, reason: "tasks api unreachable" });
+          return json({ error: "tasks api unreachable" }, 502);
+        }
+        const text = await upstream.text();
+        let parsed = null;
+        try { parsed = JSON.parse(text); } catch { /* raw */ }
+        record(actor, upstream.ok ? "dispatch.request" : "dispatch.failed",
+          { taskId, instructionLength: instruction.length, status: upstream.status });
+        if (parsed !== null) return json(parsed, upstream.status);
+        return new Response(text, { status: upstream.status,
+          headers: { "content-type": "text/plain" } });
+      }
+      if (path === "/api/dispatch-status" && method === "GET") {
+        const denied = guard(actor, { namedInstanceId });
+        if (denied) return denied;
+        const readToken = env.TASKS_READ_TOKEN || "";
+        if (!readToken) return json({ error: "dispatch status not configured" }, 503);
+        const taskId = url.searchParams.get("task_id");
+        if (typeof taskId !== "string" || !/^[a-z0-9][a-z0-9\-_]*$/.test(taskId)) {
+          return json({ error: "invalid task_id" }, 400);
+        }
+        let upstream;
+        try {
+          upstream = await fetchImpl(`https://api.casuconsulto.click/tasks/${taskId}`, {
+            headers: { authorization: `Bearer ${readToken}` },
+            signal: AbortSignal.timeout(10000),
+          });
+        } catch {
+          return json({ error: "tasks api unreachable" }, 502);
+        }
+        let task = null;
+        try { task = await upstream.json(); } catch { /* fall through */ }
+        if (!upstream.ok) return json({ error: (task && task.error) || "tasks api error" }, upstream.status);
+        return json({ ok: true, dispatch: {
+          state: task.dispatch_state ?? null,
+          job_id: task.dispatch_job_id ?? null,
+          report: task.dispatch_report ?? "",
+          updated_at: task.dispatch_updated_at ?? null,
+        } });
+      }
+
       if (path === "/api/diagnostics" && method === "GET") {
         const denied = guard(actor, { classes: ["task", "wiring"], namedInstanceId });
         if (denied) return denied;
@@ -1988,6 +2405,17 @@ if (import.meta.main) {
       console.log("agent private key jwk — shown once, store it outside this host:");
       console.log(JSON.stringify(agentPrivateKeyJwk));
     }
+  } else if (args[0] === "provision-oz-prod") {
+    // canonical tenant: oz unencrypted, public view on, parity doc +
+    // overlay, provider state + auth bridge installed (src/prod.js).
+    // bootstrap passcode from env, never printed; oz's existing passcode
+    // works via the bridge. demo tenant is never seeded here.
+    const passcode = process.env.BOOTSTRAP_PASSCODE;
+    if (!passcode) { console.error("usage: BOOTSTRAP_PASSCODE=... bun src/server.js provision-oz-prod"); process.exit(1); }
+    if (store.getByUsername("oz")) { console.log("oz already provisioned; leaving store untouched"); process.exit(0); }
+    const { provisionOzProd } = await import("./prod.js");
+    const instance = await provisionOzProd(store, { passcode });
+    console.log(`provisioned oz (${instance.id}) unencrypted publicView=true units=${instance.grammarDoc.panes[0].units.length}`);
   } else if (args[0] === "seed-demo") {
     // public demo provisioning: synthetic demo tenant only, passcode from
     // DEMO_PASSCODE env (never printed, verifier-only at rest). no oz
