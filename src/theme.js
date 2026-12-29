@@ -869,6 +869,15 @@ const HUB_FRAGMENT_CSS = `
 § .dg-repo-date{margin-left:auto;font-size:11px;color:var(--dg-muted);white-space:nowrap}
 § .dg-repo-desc{font-size:12.5px;color:var(--dg-muted);margin-top:1px;line-height:1.55;overflow-wrap:break-word}
 § .dg-repo-meta{font-size:11px;color:var(--dg-muted);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+§ .dg-tv-row{border-top:1px solid var(--dg-line);padding:12px 2px 11px;list-style:none}
+§ .dg-upcoming-list>.dg-tv-row:first-child{border-top:none}
+§ .dg-tv-top{display:flex;align-items:baseline;gap:9px;flex-wrap:wrap}
+§ .dg-tv-name{font-size:14.5px;font-weight:700;color:var(--dg-ink)}
+§ .dg-tv-time{font-size:12px;font-weight:700;color:var(--dg-muted);white-space:nowrap}
+§ .dg-tv-place{font-size:12.5px;color:var(--dg-muted);margin-top:1px;line-height:1.55;overflow-wrap:break-word}
+§ .dg-tv-leg{display:flex;align-items:center;gap:8px;margin-top:8px;font-size:13px;flex-wrap:wrap;color:var(--dg-ink)}
+§ .dg-tv-dir{font-size:10px;font-weight:700;padding:3px 8px;border-radius:5px;letter-spacing:.2px;background:var(--dg-card);color:var(--dg-blue);white-space:nowrap;flex:none;text-transform:uppercase}
+§ .dg-tv-fallback{font-size:12.5px;color:var(--dg-muted);margin-top:8px}
 § .dg-task input[type="checkbox"]{accent-color:var(--dg-ok);width:16px;height:16px}
 § .dg-grouped{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px}
 § .dg-digest-group{min-width:0}

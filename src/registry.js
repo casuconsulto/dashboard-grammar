@@ -332,16 +332,28 @@ function upcomingList(data, settings = {}) {
   const lines = rows.map((r) => {
     const when = r?.when ?? [r?.date, r?.time].filter(Boolean).join(" ") ??
       [r?.start, r?.end].filter(Boolean).join(" – ");
-    const legs = asList(r?.legs).map((leg) =>
-      `<span class="dg-row-detail">${esc(statusLabel(
-        leg?.status === "unverified" ? "warn" : "reference",
-        `${leg?.label ?? "leg"}: ${leg?.text ?? ""}`))}</span>`).join("");
+    const legRows = asList(r?.legs);
+    if (legRows.length) {
+      // original travel row: name + time top, place below, each leg
+      // its own line with direction pill, fallback last. stacked,
+      // never column-bunched flex.
+      const legs = legRows.map((leg) =>
+        `<div class="dg-tv-leg"><span class="dg-tv-dir">${esc(leg?.label ?? "leg")}</span>` +
+        `<span>${esc(leg?.text ?? "")}</span></div>`).join("");
+      return `<li class="dg-tv-row" ${searchAttrs(`${titleOf(r)} ${detailOf(r)} ${when}`)}>` +
+        `<div class="dg-tv-top"><span class="dg-tv-name">${esc(titleOf(r))}</span>` +
+        (when ? `<span class="dg-tv-time">${esc(when)}</span>` : "") + `</div>` +
+        (r?.place ? `<div class="dg-tv-place">${esc(r.place)}</div>` : "") +
+        (detailOf(r) ? `<div class="dg-tv-place">${esc(detailOf(r))}</div>` : "") +
+        legs +
+        (r?.fallback ? `<div class="dg-tv-fallback">${esc(statusLabel("info", `fallback: ${r.fallback}`))}</div>` : "") +
+        `</li>`;
+    }
     return `<li class="dg-row" ${searchAttrs(`${titleOf(r)} ${detailOf(r)} ${when}`)}>` +
       (when ? `<span class="dg-row-meta">${esc(when)}</span>` : "") +
       `<span class="dg-row-title">${esc(titleOf(r))}</span>` +
       (r?.place ? `<span class="dg-row-detail">${esc(r.place)}</span>` : "") +
       (detailOf(r) ? `<span class="dg-row-detail">${esc(detailOf(r))}</span>` : "") +
-      legs +
       (r?.fallback ? `<span class="dg-row-detail">${esc(statusLabel("info", `fallback: ${r.fallback}`))}</span>` : "") +
       `</li>`;
   }).join("");
