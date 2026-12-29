@@ -31,7 +31,7 @@ demo-only and printed on purpose):
   (tasks, projects, series, counts, records). the seed prints an agent
   private key jwk once; it is never stored.
 - `oz` / `oz-demo-passcode-1234` — unencrypted instance, same code path,
-  generic section-shaped placeholder structure only.
+  carrying the parity grammar doc (below) with synthetic data only.
 
 ## provision a real tenant (admin, manual only)
 
@@ -47,8 +47,15 @@ outside this host. provisioning also exists as a function:
 ## tests
 
 ```sh
-bun test tests/server.test.js
+bun test
 ```
+
+`tests/auth.test.js` (slice b) drives a synthetic webauthn authenticator
+(es256 + rs256, attestation none) through the real enroll/verify
+endpoints: valid enroll+login, bad signature refused, wrong origin
+refused, cross-tenant credential refused, challenge replay refused,
+enroll challenge session-bound, revoked passkey dead; plus token expiry
+(default/custom bounds, expired refused on rest + mcp with audit, rotate).
 
 covers: wrong passcode 401, cross-tenant refused (session + token, rest +
 mcp), token class filtering (rest, mcp `tools/list`, mcp `tools/call`),
@@ -66,9 +73,18 @@ shape + honest 501.
   - `task` — task rows only.
   - `wiring` — declarative dashboard wiring only (units, bindings,
     settings, templates, export/import). no code execution, ever.
-- tenants mint/revoke tokens from a logged-in session (`/api/tokens` or the
-  builder ui). a token value is shown once; the store keeps only its
-  sha-256 hash. tokens cannot mint tokens or read the audit log.
+- tenants mint/rotate/revoke tokens from a logged-in session
+  (`/api/tokens`, `/api/tokens/<id>/rotate`, or the builder ui). a token
+  value is shown once; the store keeps only its sha-256 hash. tokens
+  cannot mint tokens or read the audit log.
+- tokens expire: `expiresAt` on every new mint, tenant-chosen via
+  `expiresAt` / `ttlDays` / `ttlSeconds` within bounds (future, at most
+  365 days), default 90 days. an expired token is refused 401 on rest
+  and mcp, and the first refusal writes a `token.expired` audit entry.
+  rotate revokes the old value and issues a new one (same class/label,
+  keeps the old expiry while it is still ahead unless a new one is
+  given). legacy tokens minted before expiry existed have no
+  `expiresAt` and work until revoked; new mints always set one.
 - every mutation and login (success and failure) writes an audit entry,
   readable by the tenant at `/api/audit` and in the builder ui. audit
   detail is metadata only, never task content.
@@ -127,15 +143,42 @@ lowercase copy except proper nouns, `autocomplete="username"` /
 `autocomplete="current-password"` on login and never `autocomplete="off"`
 anywhere.
 
-## owed device step: passkey enrollment
+## auth: passcode + passkey
 
-the login page has a use-passkey button and `POST /api/passkey/options`
-returns a real webauthn options shape (challenge, rp, user,
-pubkeycredparams). enrollment and verification
-(`/api/passkey/enroll`, `/api/passkey/verify`) return an honest 501 until
-the ceremony is built and tested on a real device. owed: oz enrolls a
-passkey on his phone, then enroll/verify get implemented against that
-device check. until then passcode login is the working path.
+passcode is bootstrap and fallback: manual provisioning sets it, first
+login uses it, and it stays valid after passkey enrollment. passkey
+enrollment is session-only (builder ui, "enroll passkey on this
+device"), never anonymous and never by token.
+
+- per-host rp: the property host is the rp id (`PASSKEY_RP_ID` may name
+  a registrable suffix of the request host; `PASSKEY_ORIGIN` pins the
+  expected origin, default the request's own). origin allowlist is
+  exactly that own origin.
+- residentKey required, transports internal+hybrid, user verification
+  required, attestation `none` (the only format accepted), es256 and
+  rs256 credentials.
+- endpoints: `POST /api/passkey/enroll/options` + `POST
+  /api/passkey/enroll` (session), `POST /api/passkey/options` +
+  `POST /api/passkey/verify` (login; username optional — omit it for
+  the discoverable-credential flow), `GET /api/passkeys`,
+  `DELETE /api/passkeys/<id>` (session).
+- challenges are random, 5-minute, single-use (consumed pass or fail),
+  bound to the tenant and, for enrollment, to the issuing session.
+  credentials are stored per tenant instance, public material only; a
+  credential enrolled to one tenant cannot log in as, or be enrolled
+  under, another. assertion signatures, rp id hash, origin, uv flag
+  and sign-count monotonicity are all verified server-side.
+- enroll/login/revoke and their failures are audited
+  (`passkey.enroll`, `login.passkey.success`, `login.passkey.failed`,
+  `passkey.revoke`).
+- honest limit: a passkey session authenticates but does not unwrap
+  the instance key (no prf extension yet), so on encrypted instances
+  content stays ciphertext (`keyLocked: true` in the verify response)
+  until a passcode login unlocks it.
+- owed device check: oz enrolls a passkey on his phone and signs in
+  with it. synthetic-authenticator tests prove the ceremony math and
+  binding rules; they do not prove that device, and nothing here
+  claims they do.
 
 ## honest limits
 
@@ -158,8 +201,10 @@ device check. until then passcode login is the working path.
   a single json file written whole on each mutation — fine for v1 scale,
   not a database; concurrent writers will clobber.
 - token values are bearer credentials: anyone holding one acts as that
-  class on that instance until revoked. there is no expiry yet.
-- passkey login does not work yet (see owed device step above); the button
-  attempts the ceremony and falls back to passcode with an honest message.
+  class on that instance until revoked or expired.
+- passkey login works against the synthetic authenticator in tests; the
+  real-device enrollment check on oz's phone is still owed (see auth
+  section), and a passkey session does not unlock encrypted content
+  until prf unwrapping exists.
 - nothing here is deployed; canonical flip, dns, and real provisioning are
   separate deliberate acts.

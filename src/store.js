@@ -71,6 +71,55 @@ export class Store {
     }
     return null;
   }
+
+  // passkey credentials live on the tenant instance they were enrolled
+  // under; lookup by credential id finds the owning tenant (or nobody).
+  findCredentialById(credentialId) {
+    for (const instance of this.listInstances()) {
+      const credential = (instance.passkeys || []).find((c) => c.id === credentialId);
+      if (credential) return { instance, credential };
+    }
+    return null;
+  }
+}
+
+// ---------- token expiry ----------
+// every newly minted task/wiring token carries expiresAt. the tenant picks
+// the lifetime (expiresAt iso, or ttlDays / ttlSeconds) inside hard bounds;
+// no choice means the default. legacy tokens minted before expiry existed
+// have no expiresAt and keep working until revoked — new mints always set
+// one, so the legacy set only shrinks.
+
+export const TOKEN_DEFAULT_TTL_DAYS = 90;
+export const TOKEN_MAX_TTL_DAYS = 365;
+
+export function isTokenExpired(token, now = Date.now()) {
+  return Boolean(token?.expiresAt) && Date.parse(token.expiresAt) <= now;
+}
+
+// resolves mint/rotate input to an expiresAt iso string, or throws with a
+// tenant-readable reason. bounds: future, at most TOKEN_MAX_TTL_DAYS out.
+export function resolveTokenExpiry(input = {}, now = Date.now()) {
+  let expiresMs = null;
+  if (input.expiresAt !== undefined && input.expiresAt !== null && input.expiresAt !== "") {
+    expiresMs = Date.parse(input.expiresAt);
+    if (!Number.isFinite(expiresMs)) throw new Error("expiresAt must be an iso date/time");
+  } else if (input.ttlDays !== undefined && input.ttlDays !== null && input.ttlDays !== "") {
+    const days = Number(input.ttlDays);
+    if (!Number.isFinite(days) || days <= 0) throw new Error("ttlDays must be a positive number");
+    expiresMs = now + days * 24 * 60 * 60 * 1000;
+  } else if (input.ttlSeconds !== undefined && input.ttlSeconds !== null && input.ttlSeconds !== "") {
+    const seconds = Number(input.ttlSeconds);
+    if (!Number.isFinite(seconds) || seconds <= 0) throw new Error("ttlSeconds must be a positive number");
+    expiresMs = now + seconds * 1000;
+  } else {
+    expiresMs = now + TOKEN_DEFAULT_TTL_DAYS * 24 * 60 * 60 * 1000;
+  }
+  if (expiresMs <= now) throw new Error("token expiry must be in the future");
+  if (expiresMs > now + TOKEN_MAX_TTL_DAYS * 24 * 60 * 60 * 1000) {
+    throw new Error(`token expiry is at most ${TOKEN_MAX_TTL_DAYS} days out`);
+  }
+  return new Date(expiresMs).toISOString();
 }
 
 // admin-only provisioning. returns the instance plus shown-once material
@@ -104,6 +153,7 @@ export async function provisionInstance(store, {
     },
     tasks: [],
     tokens: [],
+    passkeys: [], // enrolled webauthn credentials, public material only
     audit: [],
     createdAt: new Date().toISOString(),
   };

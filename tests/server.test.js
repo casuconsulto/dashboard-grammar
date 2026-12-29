@@ -355,13 +355,14 @@ describe("public view + unencrypted path + demo seed", () => {
     expect(demoStore.serialize()).not.toContain("project lighthouse");
   });
 
-  test("passkey options endpoint returns a webauthn shape; enroll is honest 501", async () => {
+  test("passkey options endpoint returns a webauthn shape; enroll is session-only", async () => {
     const res = await req("/api/passkey/options", { method: "POST", body: { username: "alice" } });
     expect(res.status).toBe(200);
     const options = await res.json();
     expect(options.challenge).toBeTruthy();
     expect(options.pubKeyCredParams.length).toBeGreaterThan(0);
+    expect(options.authenticatorSelection.residentKey).toBe("required");
     const enroll = await req("/api/passkey/enroll", { method: "POST", body: {} });
-    expect(enroll.status).toBe(501);
+    expect(enroll.status).toBe(401);
   });
 });

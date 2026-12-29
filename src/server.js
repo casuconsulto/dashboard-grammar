@@ -25,13 +25,20 @@
 // minimal structural unit edits on doc.units; catalogue/render degrade to
 // empty/listing. adapter probing tolerates signature drift; see loadGrammar.
 //
-// owed device step (code comment + README only, not ui wording): passkey
-// enrollment ceremony + verification need oz's phone to enroll and test.
-// /api/passkey/options returns a real webauthn options shape; enroll/verify
-// return an honest 501 until that device step happens.
+// passkeys (slice b): real webauthn enroll + verify, per-host rp id
+// (request host, or configured rpId as a registrable suffix of it),
+// residentKey required, transports internal+hybrid, user verification
+// required, attestation none. enrollment is session-only; challenges are
+// single-use and bound to tenant (and session, for enrollment). passcode
+// stays bootstrap/fallback. a passkey session does not unwrap the instance
+// key (no prf yet) — encrypted content stays ciphertext until passcode
+// login. owed device check: oz enrolls on his phone; synthetic
+// authenticator tests prove the ceremony math, not that device.
+// tokens carry expiresAt (tenant-chosen within bounds, default 90d);
+// expired tokens are refused on rest + mcp and the refusal is audited.
 
 import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { Store, provisionInstance, audit } from "./store.js";
+import { Store, provisionInstance, audit, isTokenExpired, resolveTokenExpiry } from "./store.js";
 import {
   verifyPasscode,
   unwrapInstanceKeyWithPasscode,
@@ -44,6 +51,14 @@ import {
   b64encode,
 } from "./crypto.js";
 import { handleMcp } from "./mcp.js";
+import {
+  PASSKEY_ALGS,
+  PASSKEY_TRANSPORTS,
+  b64urlEncode,
+  normalizeCredential,
+  verifyRegistration,
+  verifyAssertion,
+} from "./passkey.js";
 
 const SESSION_COOKIE = "dg_session";
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
@@ -53,8 +68,16 @@ const BUILTIN_DOCS = `# dashboard grammar support (built-in minimal)
 
 ## tokens
 two token classes, scoped to one instance: task tokens read/write tasks,
-wiring tokens change dashboard wiring declaratively. mint and revoke tokens
-from a logged-in session; a token value is shown once and stored hash-only.
+wiring tokens change dashboard wiring declaratively. mint, rotate and
+revoke tokens from a logged-in session; a token value is shown once and
+stored hash-only. tokens expire (default 90 days, tenant-chosen up to
+365); an expired token is refused everywhere and the refusal is audited.
+
+## passkeys
+enroll a passkey from a logged-in session (builder ui), then use-passkey
+on the login page signs in with it. passcode remains the fallback. a
+passkey session does not unlock encrypted content yet; log in with the
+passcode to decrypt.
 
 ## encryption
 on encrypted instances, task title/body/notes are aes-gcm ciphertext in the
@@ -238,10 +261,57 @@ const PRIORITY_MARK = { high: "▲ high", normal: "● normal", low: "▽ low" }
 
 // ---------- app ----------
 
-export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_PATH, grammar = null } = {}) {
+export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_PATH, grammar = null, rpId = null, origin = null } = {}) {
   const core = await loadGrammar(grammar);
   const sessions = new Map(); // id -> {instanceId, instanceKeyRaw, expiresAt}
   const loginFails = new Map(); // username -> {count, until}
+  const challenges = new Map(); // challenge -> {purpose, instanceId, sessionId, expiresAt}
+  const CHALLENGE_TTL_MS = 5 * 60 * 1000;
+
+  // per-host rp: the property host is the rp id. a configured rp id is
+  // honored only as a registrable suffix of the request host. origin
+  // allowlist is our own origin (configured, else the request's).
+  function rpIdFor(url) {
+    if (rpId && (url.hostname === rpId || url.hostname.endsWith("." + rpId))) return rpId;
+    return url.hostname;
+  }
+  function originFor(url) {
+    return origin || url.origin;
+  }
+  function issueChallenge({ purpose, instanceId = null, sessionId = null }) {
+    const now = Date.now();
+    for (const [key, entry] of challenges) if (entry.expiresAt <= now) challenges.delete(key);
+    const challenge = b64urlEncode(randomBytes(32));
+    challenges.set(challenge, { purpose, instanceId, sessionId, expiresAt: now + CHALLENGE_TTL_MS });
+    return challenge;
+  }
+  // single-use: the challenge is consumed whether verification then passes
+  // or fails, so a captured ceremony can never be replayed.
+  function consumeChallenge(challenge, purpose) {
+    const entry = challenges.get(challenge);
+    if (!entry) return null;
+    challenges.delete(challenge);
+    if (entry.purpose !== purpose || entry.expiresAt <= Date.now()) return null;
+    return entry;
+  }
+  function challengeOf(credential) {
+    try {
+      return JSON.parse(new TextDecoder().decode(credential.clientDataJSON)).challenge || null;
+    } catch { return null; }
+  }
+  function makeSession(instance, instanceKeyRaw) {
+    const sessionId = randomId("sess_");
+    sessions.set(sessionId, {
+      instanceId: instance.id,
+      instanceKeyRaw,
+      expiresAt: Date.now() + SESSION_TTL_MS,
+    });
+    return sessionId;
+  }
+  function sessionCookie(url, sessionId) {
+    const secure = url.protocol === "https:" ? "; Secure" : "";
+    return `${SESSION_COOKIE}=${encodeURIComponent(sessionId)}; Path=/; HttpOnly; SameSite=Lax${secure}`;
+  }
 
   function readDocs() {
     if (docsPath && existsSync(docsPath)) {
@@ -256,6 +326,18 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
       const hash = await sha256Hex(auth.slice(7).trim());
       const found = store.findTokenByHash(hash);
       if (!found) return null;
+      if (isTokenExpired(found.token)) {
+        // refused everywhere (guard), audited once per token so a retrying
+        // agent cannot flood the tenant's audit log.
+        if (!found.token.expiredAuditedAt) {
+          found.token.expiredAuditedAt = new Date().toISOString();
+          audit(found.instance, `token:${found.token.class}`, "token.expired", {
+            tokenId: found.token.id, class: found.token.class, expiresAt: found.token.expiresAt,
+          });
+          store.save();
+        }
+        return { kind: "token", expired: true, instance: found.instance, token: found.token, tokenClass: found.token.class };
+      }
       return { kind: "token", instance: found.instance, token: found.token, tokenClass: found.token.class };
     }
     const sessionId = cookieValue(req, SESSION_COOKIE);
@@ -274,6 +356,7 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
   // instance than the actor's bound instance is always refused.
   function guard(actor, { classes = null, namedInstanceId = null } = {}) {
     if (!actor) return json({ error: "login required" }, 401);
+    if (actor.expired) return json({ error: "token expired" }, 401);
     if (namedInstanceId && namedInstanceId !== actor.instance.id) {
       return json({ error: "cross-tenant access refused" }, 403);
     }
@@ -587,7 +670,9 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
       unitCount: unitsOf(instance.grammarDoc).length,
       taskCount: instance.tasks.length,
       tasksByStatus: byStatus,
-      tokenCount: instance.tokens.filter((t) => !t.revokedAt).length,
+      tokenCount: instance.tokens.filter((t) => !t.revokedAt && !isTokenExpired(t)).length,
+      expiredTokenCount: instance.tokens.filter((t) => !t.revokedAt && isTokenExpired(t)).length,
+      passkeyCount: (instance.passkeys || []).length,
       auditCount: instance.audit.length,
       grammarCorePresent: core.present,
       actor: actorName(actor),
@@ -671,24 +756,51 @@ const b64urlToBuf = (s) => {
   const bin = atob(b64 + "=".repeat((4 - b64.length % 4) % 4));
   return Uint8Array.from(bin, (c) => c.charCodeAt(0)).buffer;
 };
+const bufToB64url = (buf) => {
+  const bytes = new Uint8Array(buf);
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replaceAll("+","-").replaceAll("/","_").replaceAll("=","");
+};
 document.getElementById("passkey").addEventListener("click", async () => {
   const msg = document.getElementById("passkey-msg");
   try {
-    const username = document.getElementById("username").value;
+    const username = document.getElementById("username").value.trim();
     const res = await fetch("/api/passkey/options", {
       method: "POST", headers: {"content-type":"application/json"},
       body: JSON.stringify({username}),
     });
     const options = await res.json();
     if (!window.PublicKeyCredential) throw new Error("no webauthn");
-    await navigator.credentials.get({publicKey: {
+    const credential = await navigator.credentials.get({publicKey: {
       challenge: b64urlToBuf(options.challenge),
       rpId: options.rp.id,
       timeout: options.timeout,
-      userVerification: "preferred",
-      allowCredentials: [],
+      userVerification: "required",
+      allowCredentials: (options.allowCredentials || []).map((c) => ({
+        type: "public-key", id: b64urlToBuf(c.id), transports: c.transports,
+      })),
     }});
-    msg.textContent = "passkey accepted — finishing sign-in is not wired yet, use your passcode.";
+    const verify = await fetch("/api/passkey/verify", {
+      method: "POST", headers: {"content-type":"application/json"},
+      body: JSON.stringify({username, credential: {
+        id: credential.id,
+        rawId: bufToB64url(credential.rawId),
+        type: credential.type,
+        response: {
+          clientDataJSON: bufToB64url(credential.response.clientDataJSON),
+          authenticatorData: bufToB64url(credential.response.authenticatorData),
+          signature: bufToB64url(credential.response.signature),
+          userHandle: credential.response.userHandle ? bufToB64url(credential.response.userHandle) : null,
+        },
+      }}),
+    });
+    if (!verify.ok) throw new Error("verify refused");
+    const result = await verify.json();
+    if (result.keyLocked) {
+      msg.textContent = "signed in with passkey — encrypted content stays locked until passcode login. opening dashboard…";
+    }
+    location.href = "/";
   } catch {
     msg.textContent = "passkey sign-in did not work here — use your passcode.";
   }
@@ -844,10 +956,17 @@ public view on (anyone with the link sees metadata + counts, never decrypted con
 <select id="token-class" name="class"><option value="task">task — read/write tasks</option>
 <option value="wiring">wiring — declarative dashboard wiring</option></select>
 <label for="token-label">label</label><input id="token-label" name="label">
+<label for="token-ttl">expires in days (blank = 90, max 365)</label>
+<input id="token-ttl" name="ttlDays" type="number" min="1" max="365" inputmode="numeric">
 <p><button class="primary" type="submit">mint token</button></p>
 </form>
 <div id="token-once"></div>
 <div id="token-list"></div>
+
+<h2>passkeys</h2>
+<p class="muted">enroll a passkey on this device, then use-passkey on the login page signs in with it. passcode stays as fallback${instance.encrypted ? "; a passkey session does not unlock encrypted content yet" : ""}.</p>
+<p><button id="enroll-passkey" type="button">enroll passkey on this device</button></p>
+<div id="passkey-list"></div>
 
 <h2>what the host can see</h2>
 <p>plaintext on the host: task status, priority, due date, group, timestamps, dashboard layout, token labels/scopes, audit entries. ${instance.encrypted ? "encrypted, host cannot read: task titles, bodies, notes." : "this instance is unencrypted by config: task titles, bodies, notes are plaintext."}</p>
@@ -975,9 +1094,20 @@ async function refreshTokens() {
   list.replaceChildren(...tokens.map((t) => {
     const card = el("div", null, "card");
     card.append(el("span", t.class === "task" ? "◆ task" : "◇ wiring", "chip"),
-      el("span", t.revokedAt ? "✕ revoked" : "✓ active", "chip"),
+      el("span", t.revokedAt ? "✕ revoked" : t.expired ? "⌛ expired" : "✓ active", "chip"),
       el("span", t.label || "(no label)"));
+    if (t.expiresAt) card.append(el("span", "expires " + t.expiresAt.slice(0, 10), "chip"));
     if (!t.revokedAt) {
+      const rotate = el("button", "rotate");
+      rotate.addEventListener("click", async () => {
+        const data = await api("/api/tokens/" + t.id + "/rotate", {method:"POST", body: "{}"});
+        const box = document.getElementById("token-once");
+        const label = el("label", "rotated token value — shown once, copy it now");
+        const input = el("input"); input.value = data.token; input.readOnly = true;
+        box.replaceChildren(label, input);
+        refreshTokens(); refreshAudit();
+      });
+      card.append(rotate);
       const revoke = el("button", "revoke");
       revoke.addEventListener("click", async () => {
         await api("/api/tokens/" + t.id, {method:"DELETE"});
@@ -1007,8 +1137,9 @@ document.getElementById("task-form").addEventListener("submit", async (event) =>
 });
 document.getElementById("token-form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  const form = new FormData(event.target);
-  const data = await api("/api/tokens", {method:"POST", body: JSON.stringify(Object.fromEntries(form))});
+  const form = Object.fromEntries(new FormData(event.target));
+  if (!form.ttlDays) delete form.ttlDays;
+  const data = await api("/api/tokens", {method:"POST", body: JSON.stringify(form)});
   const box = document.getElementById("token-once");
   const label = el("label", "token value — shown once, copy it now");
   const input = el("input"); input.value = data.token; input.readOnly = true;
@@ -1038,7 +1169,68 @@ document.getElementById("public-view").addEventListener("change", async (event) 
   msg(event.target.checked ? "public view on" : "public view off"); refreshAudit();
 });
 
-refreshTasks(); refreshBuilder(); refreshTokens(); refreshAudit();
+async function refreshPasskeys() {
+  const {passkeys} = await api("/api/passkeys");
+  const list = document.getElementById("passkey-list");
+  list.replaceChildren(...(passkeys.length ? passkeys.map((c) => {
+    const card = el("div", null, "card");
+    card.append(el("span", "⚿ passkey", "chip"),
+      el("span", c.alg === -7 ? "es256" : c.alg === -257 ? "rs256" : "alg " + c.alg, "chip"),
+      el("span", (c.transports || []).join(" + "), "chip"),
+      el("span", c.label || c.id.slice(0, 12) + "…"));
+    if (c.lastUsedAt) card.append(el("span", "last used " + c.lastUsedAt.slice(0, 10), "chip"));
+    const revoke = el("button", "revoke");
+    revoke.addEventListener("click", async () => {
+      await api("/api/passkeys/" + encodeURIComponent(c.id), {method:"DELETE"});
+      refreshPasskeys(); refreshAudit();
+    });
+    card.append(revoke);
+    return card;
+  }) : [el("p", "no passkeys enrolled yet.", "muted")]));
+}
+const b64urlToBuf = (s) => {
+  const b64 = s.replaceAll("-","+").replaceAll("_","/");
+  const bin = atob(b64 + "=".repeat((4 - b64.length % 4) % 4));
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0)).buffer;
+};
+const bufToB64url = (buf) => {
+  const bytes = new Uint8Array(buf);
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replaceAll("+","-").replaceAll("/","_").replaceAll("=","");
+};
+document.getElementById("enroll-passkey").addEventListener("click", async () => {
+  try {
+    const options = await api("/api/passkey/enroll/options", {method:"POST", body:"{}"});
+    const credential = await navigator.credentials.create({publicKey: {
+      challenge: b64urlToBuf(options.challenge),
+      rp: options.rp,
+      user: {...options.user, id: b64urlToBuf(options.user.id)},
+      pubKeyCredParams: options.pubKeyCredParams,
+      timeout: options.timeout,
+      attestation: options.attestation,
+      authenticatorSelection: options.authenticatorSelection,
+      excludeCredentials: (options.excludeCredentials || []).map((c) => ({
+        type: "public-key", id: b64urlToBuf(c.id), transports: c.transports,
+      })),
+    }});
+    await api("/api/passkey/enroll", {method:"POST", body: JSON.stringify({credential: {
+      id: credential.id,
+      rawId: bufToB64url(credential.rawId),
+      type: credential.type,
+      response: {
+        clientDataJSON: bufToB64url(credential.response.clientDataJSON),
+        attestationObject: bufToB64url(credential.response.attestationObject),
+        transports: credential.response.getTransports ? credential.response.getTransports() : ["internal", "hybrid"],
+      },
+    }})});
+    msg("passkey enrolled"); refreshPasskeys(); refreshAudit();
+  } catch (err) {
+    msg("passkey enrollment did not work here: " + String(err.message || err));
+  }
+});
+
+refreshTasks(); refreshBuilder(); refreshTokens(); refreshPasskeys(); refreshAudit();
 </script>
 </main></body></html>`;
   }
@@ -1095,16 +1287,10 @@ ${rendered}
         if (instance.encrypted && instance.wrappedKeys?.passphrase) {
           instanceKeyRaw = await unwrapInstanceKeyWithPasscode(instance.wrappedKeys.passphrase, passcode);
         }
-        const sessionId = randomId("sess_");
-        sessions.set(sessionId, {
-          instanceId: instance.id,
-          instanceKeyRaw,
-          expiresAt: Date.now() + SESSION_TTL_MS,
-        });
+        const sessionId = makeSession(instance, instanceKeyRaw);
         audit(instance, "session", "login.success", {});
         store.save();
-        const secure = url.protocol === "https:" ? "; Secure" : "";
-        const cookie = `${SESSION_COOKIE}=${encodeURIComponent(sessionId)}; Path=/; HttpOnly; SameSite=Lax${secure}`;
+        const cookie = sessionCookie(url, sessionId);
         if ((req.headers.get("content-type") || "").includes("application/json")) {
           return json({ ok: true, instanceId: instance.id, username: instance.username }, 200, { "set-cookie": cookie });
         }
@@ -1120,32 +1306,204 @@ ${rendered}
         });
       }
 
-      // webauthn options shape is real; enrollment/verification are the owed
-      // device step (see header comment + README), hence honest 501s below.
+      // ----- passkeys -----
+      // login options (unauthenticated): username optional. naming a tenant
+      // binds the challenge to that tenant and lists its credentials;
+      // omitting it is the discoverable-credential (resident key) flow.
+      // unknown usernames get the same shape with no credentials listed.
       if (path === "/api/passkey/options" && method === "POST") {
         const body = await readBody(req);
-        const username = String(body.username || "");
-        const challenge = b64encode(randomBytes(32)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+        const username = String(body.username || "").trim();
+        const instance = username ? store.getByUsername(username) : null;
+        const challenge = issueChallenge({ purpose: "login", instanceId: instance?.id || null });
         return json({
           challenge,
-          rp: { name: "dashboard", id: url.hostname },
+          rp: { name: "dashboard", id: rpIdFor(url) },
           user: {
-            id: b64encode(new TextEncoder().encode(username || "tenant")).replaceAll("=", ""),
+            id: b64urlEncode(new TextEncoder().encode(instance?.id || username || "tenant")),
             name: username,
             displayName: username,
           },
-          pubKeyCredParams: [
-            { type: "public-key", alg: -7 },
-            { type: "public-key", alg: -257 },
-          ],
+          pubKeyCredParams: PASSKEY_ALGS,
           timeout: 60000,
           attestation: "none",
-          authenticatorSelection: { residentKey: "preferred", userVerification: "preferred" },
-          allowCredentials: [],
+          authenticatorSelection: {
+            residentKey: "required",
+            requireResidentKey: true,
+            userVerification: "required",
+          },
+          userVerification: "required",
+          allowCredentials: (instance?.passkeys || []).map((c) => ({
+            type: "public-key",
+            id: c.id,
+            transports: c.transports?.length ? c.transports : PASSKEY_TRANSPORTS,
+          })),
         });
       }
-      if ((path === "/api/passkey/enroll" || path === "/api/passkey/verify") && method === "POST") {
-        return json({ error: "passkey enrollment is not implemented yet; log in with your passcode" }, 501);
+
+      // enrollment options: session-only, challenge bound to this session
+      // and tenant. passcode login is the bootstrap that gets you here.
+      if (path === "/api/passkey/enroll/options" && method === "POST") {
+        const actor = await resolveActor(req);
+        const denied = guard(actor, {});
+        if (denied) return denied;
+        const instance = actor.instance;
+        const challenge = issueChallenge({
+          purpose: "enroll", instanceId: instance.id, sessionId: actor.sessionId,
+        });
+        return json({
+          challenge,
+          rp: { name: "dashboard", id: rpIdFor(url) },
+          user: {
+            id: b64urlEncode(new TextEncoder().encode(instance.id)),
+            name: instance.username,
+            displayName: instance.username,
+          },
+          pubKeyCredParams: PASSKEY_ALGS,
+          timeout: 60000,
+          attestation: "none",
+          authenticatorSelection: {
+            residentKey: "required",
+            requireResidentKey: true,
+            userVerification: "required",
+          },
+          excludeCredentials: (instance.passkeys || []).map((c) => ({
+            type: "public-key",
+            id: c.id,
+            transports: c.transports?.length ? c.transports : PASSKEY_TRANSPORTS,
+          })),
+        });
+      }
+
+      if (path === "/api/passkey/enroll" && method === "POST") {
+        const actor = await resolveActor(req);
+        const denied = guard(actor, {});
+        if (denied) return denied;
+        const instance = actor.instance;
+        const body = await readBody(req);
+        const credential = normalizeCredential(body);
+        const entry = credential.clientDataJSON
+          ? consumeChallenge(challengeOf(credential), "enroll")
+          : null;
+        const refuse = (message, status = 400) => {
+          audit(instance, "session", "passkey.enroll.failed", { reason: message });
+          store.save();
+          return json({ error: message }, status);
+        };
+        if (!entry) return refuse("challenge missing, expired, or already used", 401);
+        if (entry.instanceId !== instance.id || entry.sessionId !== actor.sessionId) {
+          return refuse("challenge was not issued for this session", 403);
+        }
+        let record;
+        try {
+          record = await verifyRegistration(credential, {
+            expectedChallenge: challengeOf(credential),
+            expectedOrigin: originFor(url),
+            rpId: rpIdFor(url),
+          });
+        } catch (err) {
+          return refuse(String(err?.message || err), 401);
+        }
+        const existing = store.findCredentialById(record.id);
+        if (existing) {
+          return refuse(
+            existing.instance.id === instance.id
+              ? "this passkey is already enrolled"
+              : "this passkey belongs to another tenant",
+            409,
+          );
+        }
+        record.label = String(body.label || body.credential?.label || "");
+        instance.passkeys = instance.passkeys || [];
+        instance.passkeys.push(record);
+        audit(instance, "session", "passkey.enroll", {
+          credentialId: record.id, alg: record.alg, transports: record.transports,
+        });
+        store.save();
+        return json({
+          ok: true,
+          passkey: { id: record.id, alg: record.alg, transports: record.transports, createdAt: record.createdAt },
+        }, 201);
+      }
+
+      if (path === "/api/passkey/verify" && method === "POST") {
+        const body = await readBody(req);
+        const credential = normalizeCredential(body);
+        const entry = credential.clientDataJSON
+          ? consumeChallenge(challengeOf(credential), "login")
+          : null;
+        const found = credential.credentialId ? store.findCredentialById(credential.credentialId) : null;
+        const refuse = (message, status = 401) => {
+          if (found) {
+            audit(found.instance, "session", "login.passkey.failed", { reason: message });
+            store.save();
+          }
+          return json({ error: message }, status);
+        };
+        if (!entry) return refuse("challenge missing, expired, or already used");
+        if (!found) return refuse("unknown passkey credential");
+        const { instance, credential: stored } = found;
+        // cross-tenant: a credential only ever logs in its own tenant —
+        // not the tenant named in the request, not the tenant the
+        // challenge was issued for, if either differs.
+        const named = String(body.username || "").trim();
+        if (named && instance.username.toLowerCase() !== named.toLowerCase()) {
+          return refuse("passkey belongs to another tenant", 403);
+        }
+        if (entry.instanceId && entry.instanceId !== instance.id) {
+          return refuse("challenge was issued for another tenant", 403);
+        }
+        if (credential.userHandle) {
+          const handle = new TextDecoder().decode(credential.userHandle);
+          if (handle !== instance.id) return refuse("user handle does not match tenant", 403);
+        }
+        let verified;
+        try {
+          verified = await verifyAssertion(stored, credential, {
+            expectedChallenge: challengeOf(credential),
+            expectedOrigin: originFor(url),
+            rpId: rpIdFor(url),
+          });
+        } catch (err) {
+          return refuse(String(err?.message || err));
+        }
+        stored.signCount = Math.max(stored.signCount || 0, verified.signCount);
+        stored.lastUsedAt = new Date().toISOString();
+        // no prf yet: the session authenticates but holds no instance key,
+        // so encrypted content stays ciphertext until passcode login.
+        const sessionId = makeSession(instance, null);
+        audit(instance, "session", "login.passkey.success", { credentialId: stored.id });
+        store.save();
+        return json({
+          ok: true,
+          instanceId: instance.id,
+          username: instance.username,
+          keyLocked: Boolean(instance.encrypted),
+        }, 200, { "set-cookie": sessionCookie(url, sessionId) });
+      }
+
+      if (path === "/api/passkeys" && method === "GET") {
+        const actor = await resolveActor(req);
+        const denied = guard(actor, {});
+        if (denied) return denied;
+        return json({
+          passkeys: (actor.instance.passkeys || []).map(
+            ({ id, alg, transports, label, createdAt, lastUsedAt }) =>
+              ({ id, alg, transports, label, createdAt, lastUsedAt }),
+          ),
+        });
+      }
+      const passkeyMatch = path.match(/^\/api\/passkeys\/([^/]+)$/);
+      if (passkeyMatch && method === "DELETE") {
+        const actor = await resolveActor(req);
+        const denied = guard(actor, {});
+        if (denied) return denied;
+        const id = decodeURIComponent(passkeyMatch[1]);
+        const before = (actor.instance.passkeys || []).length;
+        actor.instance.passkeys = (actor.instance.passkeys || []).filter((c) => c.id !== id);
+        if (actor.instance.passkeys.length === before) return json({ error: "no such passkey" }, 404);
+        record(actor, "passkey.revoke", { credentialId: id });
+        return json({ ok: true });
       }
 
       if (path.startsWith("/view/") && method === "GET") {
@@ -1321,8 +1679,15 @@ ${rendered}
         const denied = guard(actor, { namedInstanceId }); // session only
         if (denied) return denied;
         return json({
-          tokens: actor.instance.tokens.map(({ id, class: cls, label, createdAt, revokedAt }) =>
-            ({ id, class: cls, label, createdAt, revokedAt })),
+          tokens: actor.instance.tokens.map((t) => ({
+            id: t.id,
+            class: t.class,
+            label: t.label,
+            createdAt: t.createdAt,
+            expiresAt: t.expiresAt || null,
+            expired: isTokenExpired(t),
+            revokedAt: t.revokedAt,
+          })),
         });
       }
       if (path === "/api/tokens" && method === "POST") {
@@ -1332,6 +1697,12 @@ ${rendered}
         if (!["task", "wiring"].includes(body.class)) {
           return json({ error: "class must be task or wiring" }, 400);
         }
+        let expiresAt;
+        try {
+          expiresAt = resolveTokenExpiry(body);
+        } catch (err) {
+          return json({ error: String(err?.message || err) }, 400);
+        }
         const value = randomToken();
         const token = {
           id: randomId("tok_"),
@@ -1339,12 +1710,49 @@ ${rendered}
           label: String(body.label || ""),
           hash: await sha256Hex(value),
           createdAt: new Date().toISOString(),
+          expiresAt,
           revokedAt: null,
         };
         actor.instance.tokens.push(token);
-        record(actor, "token.mint", { tokenId: token.id, class: token.class, label: token.label });
+        record(actor, "token.mint", { tokenId: token.id, class: token.class, label: token.label, expiresAt });
         // shown once: this response is the only place the value ever appears.
-        return json({ token: value, id: token.id, class: token.class, label: token.label }, 201);
+        return json({ token: value, id: token.id, class: token.class, label: token.label, expiresAt }, 201);
+      }
+      const rotateMatch = path.match(/^\/api\/tokens\/([^/]+)\/rotate$/);
+      if (rotateMatch && method === "POST") {
+        const body = await readBody(req);
+        const denied = guard(actor, { namedInstanceId: body.instanceId || namedInstanceId });
+        if (denied) return denied;
+        const old = actor.instance.tokens.find((t) => t.id === decodeURIComponent(rotateMatch[1]));
+        if (!old) return json({ error: "no such token" }, 404);
+        if (old.revokedAt) return json({ error: "token already revoked" }, 409);
+        let expiresAt;
+        try {
+          // explicit expiry wins; otherwise keep the old expiry if it is
+          // still ahead, else fall back to the default lifetime.
+          const wantsExpiry = body.expiresAt || body.ttlDays || body.ttlSeconds;
+          expiresAt = wantsExpiry
+            ? resolveTokenExpiry(body)
+            : (old.expiresAt && !isTokenExpired(old) ? old.expiresAt : resolveTokenExpiry({}));
+        } catch (err) {
+          return json({ error: String(err?.message || err) }, 400);
+        }
+        const value = randomToken();
+        const token = {
+          id: randomId("tok_"),
+          class: old.class,
+          label: String(body.label ?? old.label ?? ""),
+          hash: await sha256Hex(value),
+          createdAt: new Date().toISOString(),
+          expiresAt,
+          revokedAt: null,
+        };
+        old.revokedAt = new Date().toISOString();
+        actor.instance.tokens.push(token);
+        record(actor, "token.rotate", {
+          tokenId: token.id, rotatedFrom: old.id, class: token.class, label: token.label, expiresAt,
+        });
+        return json({ token: value, id: token.id, class: token.class, label: token.label, expiresAt, rotatedFrom: old.id }, 201);
       }
       const tokenMatch = path.match(/^\/api\/tokens\/([^/]+)$/);
       if (tokenMatch && method === "DELETE") {
@@ -1423,7 +1831,7 @@ if (import.meta.main) {
       const seeded = await seedDemo(store);
       console.log("demo seeded:", JSON.stringify(seeded, null, 2));
     }
-    const app = await createApp({ store });
+    const app = await createApp({ store, rpId: process.env.PASSKEY_RP_ID || null, origin: process.env.PASSKEY_ORIGIN || null });
     const port = Number(process.env.PORT || 8787);
     Bun.serve({ port, fetch: app.fetch });
     console.log(`dashboard grammar listening on http://localhost:${port} (store: ${storePath}, grammar core present: ${app.core.present})`);
