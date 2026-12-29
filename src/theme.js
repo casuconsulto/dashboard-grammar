@@ -319,7 +319,7 @@ export const DEFAULT_THEME = {
     unit: { background: "card", borderColor: "line", borderRadius: "radius-card", boxShadow: "shadow-card", padding: "card-padding" },
     pill: { borderRadius: "radius-pill" },
   },
-  layout: { railUnits: [], wideUnits: [] },
+  layout: { railUnits: [], wideUnits: [], bannerAfterUnits: [] },
   chrome: { pet: false, selector: false },
 };
 
@@ -348,7 +348,8 @@ export const HUB_THEME = {
   },
   layout: {
     railUnits: ["for-you", "coming-up", "shared", "crossword"],
-    wideUnits: ["travel", "projects", "repos", "digest-edition", "digest-stories", "digest-projects", "digest-archive", "affect"],
+    wideUnits: ["travel", "projects", "repos", "digest", "digest-edition", "digest-stories", "digest-projects", "digest-archive", "affect"],
+    bannerAfterUnits: ["streak-hero", "checkins"],
   },
   chrome: {
     pet: true,
@@ -369,7 +370,7 @@ const TOKEN_KEYS = ["type", "value", "ref", "fallback", "description"];
 const TOKEN_TYPE_KEYS = ["valueType", "values", "min", "max", "default", "fallback", "description"];
 const TYPOGRAPHY_KEYS = ["fontFamily", "headingFontFamily", "baseSize",
   "lineHeight", "headingLetterSpacing", "buttonCase", "headingCase"];
-const LAYOUT_KEYS = ["railUnits", "wideUnits"];
+const LAYOUT_KEYS = ["railUnits", "wideUnits", "bannerAfterUnits"];
 const CHROME_KEYS = ["pet", "selector", "subtitle", "timezone"];
 
 function validateTokenTypeDef(name, def, path) {
@@ -652,9 +653,9 @@ export function validateThemeDefinition(input) {
     }
   }
 
-  const layout = { railUnits: [], wideUnits: [] };
+  const layout = { railUnits: [], wideUnits: [], bannerAfterUnits: [] };
   const rawLayout = input.layout ?? {};
-  if (!isPlainObject(rawLayout)) fail("theme.layout", "layout must be an object {railUnits?, wideUnits?}");
+  if (!isPlainObject(rawLayout)) fail("theme.layout", "layout must be an object {railUnits?, wideUnits?, bannerAfterUnits?}");
   checkKeys(rawLayout, LAYOUT_KEYS, "theme.layout");
   for (const field of LAYOUT_KEYS) {
     if (rawLayout[field] === undefined) continue;
@@ -884,10 +885,6 @@ const HUB_FRAGMENT_CSS = `
 § .dg-readout-cell:nth-child(8) .dg-readout-value{color:color-mix(in srgb,var(--dg-blue) 70%,var(--dg-ink))}
 § .dg-readout-label{display:block;font-size:.82rem;color:var(--dg-muted);text-transform:uppercase;letter-spacing:.08em;margin-top:4px}
 § .dg-multi-axis svg{color:var(--dg-muted)}
-§ .dg-multi-axis polyline{stroke:var(--dg-ok)}
-§ .dg-multi-axis polyline:nth-of-type(2n){stroke:var(--dg-blue)}
-§ .dg-multi-axis polyline:nth-of-type(3n){stroke:var(--dg-warn)}
-§ .dg-multi-axis polyline:nth-of-type(4n){stroke:var(--dg-bad)}
 § .dg-chip-row{display:flex;flex-wrap:wrap;gap:8px}
 § .dg-catalog-row{border-top:1px solid var(--dg-line);padding:11px 2px 10px;color:var(--dg-ink)}
 § .dg-field{border-bottom:1px dotted var(--dg-line);padding:6px 0}
@@ -895,6 +892,30 @@ const HUB_FRAGMENT_CSS = `
 § .dg-count-value{font-size:2.4rem;color:var(--dg-ok)}
 § .dg-empty{color:var(--dg-muted)}
 § .dg-no-results{color:var(--dg-warn)}
+§ .dg-group-head{display:flex;align-items:center;gap:11px;width:100%;background:none;border:0;color:inherit;font:inherit;cursor:pointer;text-align:left;padding:0;min-height:44px}
+§ .dg-group-head .dg-group-title{font-size:18px}
+§ .dg-grouped-board .dg-digest-group{border:0;border-top:1px solid var(--dg-line);border-radius:0;background:transparent;padding:6px 0 8px}
+§ .dg-grouped-board .dg-digest-group:nth-child(-n+2){border-top:0}
+§ .dg-status-pill{display:inline-flex;border:1px solid var(--dg-btn-line);border-radius:var(--dg-radius-pill);padding:1px 8px;font-size:11px;margin-right:6px;background:var(--dg-card);color:var(--dg-ink)}
+§ .dg-row-pills{display:flex;flex-wrap:wrap;gap:4px;flex:1 1 100%}
+§ .dg-clamp{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+§ .dg-swatch{display:inline-block;width:10px;height:10px;margin-right:6px;border:1px solid var(--dg-line)}
+§ .dg-week-strip{display:flex;gap:8px;flex-wrap:wrap;margin:14px 0}
+§ .dg-week-day{flex:1 1 90px;min-width:0;border:1px solid var(--dg-line);border-radius:var(--dg-radius-card);padding:8px;color:var(--dg-ink);text-decoration:none;display:block;overflow-wrap:anywhere}
+§ .dg-dep-bar{display:block;height:4px;background:var(--dg-bad);margin-top:6px;max-width:100%}
+§ .dg-day-card{border-top:1px solid var(--dg-line);padding:6px 0}
+§ .dg-day-head{display:flex;gap:12px;flex-wrap:wrap;align-items:baseline;width:100%;background:none;border:0;color:inherit;font:inherit;cursor:pointer;text-align:left;min-height:44px;padding:6px 0}
+§ .dg-readout-fields{display:grid;grid-template-columns:1fr 1fr;gap:0 18px}
+§ .dg-kicker{text-transform:uppercase;letter-spacing:.08em;font-size:.78rem;color:var(--dg-warn)}
+§ .dg-xw-preview{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;max-width:150px}
+§ .dg-xw-cell{aspect-ratio:1;border:1px solid var(--dg-line);background:var(--dg-paper)}
+§ .dg-xw-grid{display:grid;grid-template-columns:repeat(4,52px);gap:5px;margin:14px 0}
+§ .dg-xw-input{width:52px;height:52px;min-height:52px;text-align:center;text-transform:uppercase;font-size:20px;font-weight:700;border-radius:9px;background:var(--dg-paper);color:var(--dg-ink)}
+§ .dg-xw-input.good{border-color:#7a8b59;background:#f0f4e9;color:#243014}
+§ .dg-xw-input.bad{border-color:#c0392b;background:#fdecea;color:#c0392b}
+§ .dg-xw-clues{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+§ .dg-digest-nav{align-items:center}
+@media (max-width:700px){§ .dg-xw-grid{grid-template-columns:repeat(4,minmax(0,1fr))}§ .dg-xw-input{width:100%}§ .dg-xw-clues{grid-template-columns:1fr}§ .dg-readout-fields{grid-template-columns:1fr}}
 @media (max-width:900px){
 § .dg-layout{grid-template-columns:minmax(0,1fr)}
 § .dg-rail{display:grid;grid-template-columns:1fr 1fr;align-items:start}
@@ -1022,7 +1043,12 @@ ${scope} button.primary{background:var(--dg-blue);border-color:var(--dg-blue);co
 ${scope} .muted{color:var(--dg-muted)}
 ${scope} .error{color:var(--dg-bad)}
 ${scope} .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
-${scope} .row>*{flex:1 1 auto;min-width:0}
+${scope} .row>*{flex:1 1 220px;min-width:0;max-width:100%}
+${scope} input,${scope} select,${scope} textarea{min-width:0;max-width:100%}
+${scope} p,${scope} .card{overflow-wrap:anywhere;min-width:0}
+${scope} .builder-nav{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
+${scope} .builder-preview{border:2px dashed var(--dg-btn-line);padding:12px;margin:16px 0;overflow:hidden}
+${scope} .account-card{border:2px solid var(--dg-btn-line);background:var(--dg-card);padding:16px;margin:16px 0}
 ${scope} .token-row>input{flex:1 1 0;min-width:0;width:auto}
 ${scope} footer{display:flex;align-items:center;gap:8px;flex-wrap:wrap;color:var(--dg-muted);font-size:12.5px;padding:26px 0 6px}
 ${scope} #dispatch{margin-top:16px}
@@ -1096,7 +1122,7 @@ export function selectorSheetHtml() {
  * writes the casu-theme cookie on each pick; closing reverts
  * nothing. legacy muse-dash-prefs adoption runs on load through a
  * throwaway mount, same as the original dashboard. */
-export function selectorScript() {
+export function selectorScript({ readonly = false } = {}) {
   return `
 (function(){
   var mount=null;
@@ -1107,7 +1133,7 @@ export function selectorScript() {
     }
     return window.CasuThemes.mount(el, {
       host:'dashboard', defaultTheme:'hub', fonts:${JSON.stringify(CASU_FONTS)},
-      mode:mode, readonly:false, onApply:null, onCancel:null
+      mode:mode, readonly:${readonly ? 'true' : 'false'}, onApply:null, onCancel:null
     });
   }
   function adoptLegacy(){

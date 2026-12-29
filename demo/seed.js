@@ -132,14 +132,8 @@ export const PARITY_BINDINGS = {
     source: "tenant project list, stalled/blocked first" },
   "repos:all": { shape: "list-of-records", fields: "title, detail, source, time, meta, url",
     source: "tenant repo list with latest commit per repo" },
-  "digest:edition": { shape: "record", fields: "date, overview, stories, projects",
-    source: "daily digest edition header" },
-  "digest:stories": { shape: "list-of-records", fields: "rank, title, detail, source, meta, url",
-    source: "daily digest edition stories" },
-  "digest:projects": { shape: "list-of-records", fields: "title, detail, url",
-    source: "daily digest edition projects" },
-  "digest:archive": { shape: "list-of-records", fields: "label",
-    source: "daily digest archive counts per edition" },
+  "digest:edition": { shape: "record", fields: "date, overview, editions[{stories,projects}], archive",
+    source: "daily digest editions with archive chips" },
 };
 
 const SYNTHETIC_AXES = [
@@ -169,8 +163,8 @@ export function ozParityDoc() {
   add("streak-hero", "oz:counter-hero", "streak", "counter:streak", { label: "days on streak" });
   add("checkins", "oz:multi-axis-series", "check-ins", "checkins:axes",
     { axes: SYNTHETIC_AXES, max: 10, limit: 30, recent: 5 });
-  add("needs-you", "grouped-list", "needs you", "groups:needs-you", { limit: 5 });
-  add("still-on-board", "grouped-list", "still on the board", "groups:still-on-board", { limit: 5 });
+  add("needs-you", "grouped-list", "needs you", "groups:needs-you", { limit: 5, variant: "cards" });
+  add("still-on-board", "grouped-list", "still on the board", "groups:still-on-board", { limit: 5, variant: "board" });
   add("at-a-glance", "chip-row", "today at a glance", "basics:today", { limit: 5 });
   add("for-you", "digest-list", "for you", "modules:for-you", { groupBySource: false, limit: 10 });
   add("coming-up", "upcoming", "coming up", "agenda:coming-up", { limit: 10 });
@@ -178,11 +172,7 @@ export function ozParityDoc() {
   add("travel", "upcoming", "today's travel", "travel:today", { limit: 10 });
   add("projects", "work-list", "projects in motion", "projects:in-motion", { limit: 5, noteLabel: "stalled" });
   add("repos", "digest-list", "repos", "repos:all", { groupBySource: false, limit: 20 });
-  add("digest-edition", "record-card", "daily digest", "digest:edition",
-    { fields: ["date", "overview", "stories", "projects"] });
-  add("digest-stories", "digest-list", "digest stories", "digest:stories", { groupBySource: true, limit: 20 });
-  add("digest-projects", "digest-list", "digest projects", "digest:projects", { groupBySource: false, limit: 10 });
-  add("digest-archive", "chip-row", "digest archive", "digest:archive", { limit: 8 });
+  add("digest", "digest-edition", "daily tech digest", "digest:edition", {});
   doc = setSettings(doc, "checkins", { recent: 5 });
   return validateGrammarDoc(doc, { registry: globalRegistry, overlay: ozOverlay });
 }
@@ -251,7 +241,10 @@ export function ozParityData() {
         time: "2027-01-02", meta: "def5678 synthetic commit · main", url: "https://example.invalid/repo-two" },
     ],
     "digest:edition": { date: "2027-01-03", overview: "synthetic edition overview",
-      stories: "2 stories", projects: "1 project" },
+      editions: [{ date: "2027-01-03", overview: "synthetic edition overview",
+        stories: [{ rank: 1, title: "example story one", detail: "synthetic story summary", source: "wire one", meta: "10 points", url: "https://example.invalid/story-one" }],
+        projects: [{ title: "example digest project", detail: "synthetic", url: "https://example.invalid/p" }] }],
+      archive: [{ date: "2027-01-02", storyCount: 2, projectCount: 1, label: "2027-01-02 · 2 stories · 1 project" }] },
     "digest:stories": [
       { rank: 1, title: "example story one", detail: "synthetic story summary",
         source: "wire one", meta: "10 points · 4 comments", url: "https://example.invalid/story-one" },

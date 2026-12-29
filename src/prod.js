@@ -50,9 +50,8 @@ export function ozProdDoc() {
       "agreement", "crossings", "rules", "note", "detail"] },
   });
   doc = addUnit(doc, "today", {
-    id: "crossword", component: "record-card", title: "crossword",
-    binding: "crossword:today",
-    settings: { fields: ["grid", "across", "down"] },
+    id: "crossword", component: "crossword", title: "a small pause",
+    binding: "crossword:today", settings: {},
   });
   return validateGrammarDoc(doc, { registry: globalRegistry, overlay: ozOverlay });
 }

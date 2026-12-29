@@ -1216,7 +1216,11 @@ ${r.request ? `<h3>continue with Muse</h3><textarea readonly data-request-box>${
     if (builder)
       parts.push(`<a class="btn" href="#theme-editor">${ICON_THEME}theme</a>`);
     if (authed && !builder)
-      parts.push(`<a class="btn" href="/builder">${ICON_CUSTOMIZE}customize</a>`);
+      parts.push(`<button class="btn" id="customizeBtn" type="button">${ICON_CUSTOMIZE}customize</button>`);
+    if (authed && !builder)
+      parts.push(`<a class="btn" href="/builder#account">⚿ account</a>`);
+    if (!authed && !builder)
+      parts.push(`<button class="btn" id="themeBtn" type="button">${ICON_THEME}theme</button>`);
     if (builder)
       parts.push(`<a class="btn" href="/">${ICON_CUSTOMIZE}dashboard</a>`);
     if (authed && publicView && username)
@@ -1245,6 +1249,71 @@ ${r.request ? `<h3>continue with Muse</h3><textarea readonly data-request-box>${
       `</div>${pet && definition.chrome?.pet ? petHtml() : ""}</header>`;
   }
 
+  function customizeSheetHtml() {
+    const sections = [["checkins","the battery"],["for-you","for you"],["coming-up","coming up"],
+      ["at-a-glance","today at a glance"],["travel","today's travel"],["projects","projects in motion"],
+      ["repos","github repos"],["digest","daily tech digest"],["shared","shared with you"],["crossword","a small pause"]];
+    return `<div class="overlay" id="customizeOverlay" role="dialog" aria-modal="true" aria-label="customize">
+<div class="sheet"><div class="sheetwrap">
+<button class="xbtn" id="customizeClose" type="button" aria-label="close">✕</button>
+<p class="kicker">settings</p><h2>customize</h2>
+<h3>layout</h3>
+<div class="row" role="group" aria-label="layout">
+<button type="button" data-layout="comfortable">comfortable</button>
+<button type="button" data-layout="compact">compact</button></div>
+<h3>sections</h3>
+${sections.map(([key,label]) => `<label><input type="checkbox" data-section-pref="${key}" style="width:auto;min-height:auto"> ${label}</label>`).join("")}
+<p><button type="button" id="customizeCancel">cancel</button>
+<button type="button" id="customizeReset">reset layout</button>
+<button type="button" id="customizeApply" class="primary">apply</button></p>
+<p><a href="/builder">open builder</a> · <a href="/builder#account">account / passkey</a></p>
+</div></div></div>`;
+  }
+  function customizeScript() {
+    return `
+(function(){
+  var KEY="muse-dash-prefs";
+  function load(){ try { return JSON.parse(localStorage.getItem(KEY)||"{}") || {}; } catch { return {}; } }
+  function apply(prefs){
+    document.body.dataset.layout = prefs.layout || "comfortable";
+    for (var el of document.querySelectorAll("[data-unit]")) {
+      var key = el.getAttribute("data-unit");
+      el.style.display = prefs[key] === false ? "none" : "";
+    }
+  }
+  var stored = load(); apply(stored);
+  var draft = null;
+  var overlay = document.getElementById("customizeOverlay");
+  var btn = document.getElementById("customizeBtn");
+  if (!overlay || !btn) return;
+  function sync(){
+    for (var b of overlay.querySelectorAll("[data-layout]"))
+      b.setAttribute("aria-pressed", String(b.getAttribute("data-layout") === (draft.layout || "comfortable")));
+    for (var c of overlay.querySelectorAll("[data-section-pref]"))
+      c.checked = draft[c.getAttribute("data-section-pref")] !== false;
+  }
+  function open(){ draft = {...stored}; sync(); overlay.classList.add("open"); }
+  function close(revert){ if (revert) apply(stored); overlay.classList.remove("open"); }
+  btn.addEventListener("click", open);
+  document.getElementById("customizeClose").addEventListener("click", () => close(true));
+  document.getElementById("customizeCancel").addEventListener("click", () => close(true));
+  overlay.addEventListener("click", (e) => { if (e.target === overlay) close(true); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape" && overlay.classList.contains("open")) close(true); });
+  for (var b of overlay.querySelectorAll("[data-layout]"))
+    b.addEventListener("click", () => { draft.layout = b.getAttribute("data-layout"); sync(); apply(draft); });
+  for (var c of overlay.querySelectorAll("[data-section-pref]"))
+    c.addEventListener("change", () => { draft[c.getAttribute("data-section-pref")] = c.checked; apply(draft); });
+  document.getElementById("customizeReset").addEventListener("click", () => {
+    draft = { layout: "comfortable" }; sync(); apply(draft);
+  });
+  document.getElementById("customizeApply").addEventListener("click", () => {
+    stored = {...draft};
+    try { localStorage.setItem(KEY, JSON.stringify(stored)); } catch {}
+    apply(stored); close(false);
+  });
+})();`;
+  }
+
   // shared dashboard client behaviour: search toggle + filter,
   // status filter pills, pane tabs, catalog open/back, dispatch
   // forms. one script for dashboard, builder preview, public view.
@@ -1267,6 +1336,22 @@ ${r.request ? `<h3>continue with Muse</h3><textarea readonly data-request-box>${
       var noResults=unit.querySelector("[data-no-results]");
       if(noResults)noResults.hidden=!((q||activeStatus)&&visible===0);
     }
+    var empty=document.querySelector("[data-empty-state]");
+    if(empty){
+      var anyVisible=false;
+      for(var row of document.querySelectorAll("[data-search-item]"))
+        if(row.style.display!=="none"){anyVisible=true;break;}
+      empty.hidden=!((q||activeStatus)&&!anyVisible);
+    }
+  }
+  for(var clearBtn of document.querySelectorAll("[data-clear-filter]")){
+    clearBtn.addEventListener("click",function(){
+      if(searchInput)searchInput.value="";
+      activeStatus="";
+      for(var other of document.querySelectorAll("[data-status-filter]"))
+        other.setAttribute("aria-pressed",String(other.getAttribute("data-status-filter")===""));
+      applyFilter();
+    });
   }
   for(var toggle of document.querySelectorAll("[data-search-toggle]")){
     toggle.addEventListener("click",function(){
@@ -1275,14 +1360,13 @@ ${r.request ? `<h3>continue with Muse</h3><textarea readonly data-request-box>${
       searchRow.hidden=!open;
       toggle.setAttribute("aria-expanded",String(open));
       if(open&&searchInput)searchInput.focus();
-      if(!open&&searchInput){searchInput.value="";applyFilter();}
     });
   }
   if(searchInput)searchInput.addEventListener("input",applyFilter);
   for(var pill of document.querySelectorAll("[data-status-filter]")){
     pill.addEventListener("click",function(){
       var status=pill.getAttribute("data-status-filter");
-      activeStatus=activeStatus===status?"":status;
+      activeStatus=status;
       for(var other of document.querySelectorAll("[data-status-filter]"))
         other.setAttribute("aria-pressed",String(other.getAttribute("data-status-filter")===activeStatus));
       applyFilter();
@@ -1305,7 +1389,17 @@ ${r.request ? `<h3>continue with Muse</h3><textarea readonly data-request-box>${
       for(var chip of fig.querySelectorAll("[data-axis-solo]"))
         chip.setAttribute("aria-pressed",String(!active&&chip===this));
       for(var el of fig.querySelectorAll("[data-axis-series]"))
-        el.style.opacity=(!active&&el.getAttribute("data-axis-series")!==key)?"0.12":"";
+        el.style.display=(!active&&el.getAttribute("data-axis-series")!==key)?"none":"";
+      var allBtn=fig.querySelector("[data-axis-all]");
+      if(allBtn)allBtn.setAttribute("aria-pressed",String(active));
+    });
+  }
+  for(var allBtn of document.querySelectorAll("[data-axis-all]")){
+    allBtn.addEventListener("click",function(){
+      var fig=this.closest(".dg-multi-axis"); if(!fig)return;
+      for(var chip of fig.querySelectorAll("[data-axis-solo]"))chip.setAttribute("aria-pressed","false");
+      for(var el of fig.querySelectorAll("[data-axis-series]"))el.style.display="";
+      this.setAttribute("aria-pressed","true");
     });
   }
   for(var mt of document.querySelectorAll("[data-markers-toggle]")){
@@ -1315,6 +1409,7 @@ ${r.request ? `<h3>continue with Muse</h3><textarea readonly data-request-box>${
       this.setAttribute("aria-pressed",String(!on));
       this.textContent=on?"markers: dots":"markers: emoji";
       for(var m of fig.querySelectorAll(".dg-marker"))m.style.display=on?"none":"";
+      for(var d of fig.querySelectorAll(".dg-dot"))d.hidden=!on;
     });
   }
   for(var exp of document.querySelectorAll("[data-expand-rows]")){
@@ -1323,8 +1418,100 @@ ${r.request ? `<h3>continue with Muse</h3><textarea readonly data-request-box>${
       var open=this.getAttribute("aria-expanded")==="true";
       for(var row of scope.querySelectorAll("[data-expandable-row]"))row.hidden=open;
       this.setAttribute("aria-expanded",String(!open));
-      this.textContent=open?this.textContent.replace("▾","▸"):this.textContent.replace("▸","▾");
+      this.textContent=open?(this.getAttribute("data-more-label")||this.textContent):"▾ show less";
     });
+  }
+  for(var gh of document.querySelectorAll("[data-group-collapse]")){
+    gh.addEventListener("click",function(){
+      var body=this.parentElement.querySelector("[data-group-body]");
+      var open=this.getAttribute("aria-expanded")==="true";
+      if(body)body.hidden=open;
+      this.setAttribute("aria-expanded",String(!open));
+    });
+  }
+  for(var dh of document.querySelectorAll("[data-day-toggle]")){
+    dh.addEventListener("click",function(){
+      var card=this.closest(".dg-day-card");
+      var body=card.querySelector("[data-day-body]");
+      var open=this.getAttribute("aria-expanded")==="true";
+      if(body)body.hidden=open;
+      card.classList.toggle("collapsed",open);
+      this.setAttribute("aria-expanded",String(!open));
+    });
+  }
+  for(var wd of document.querySelectorAll("[data-week-day]")){
+    wd.addEventListener("click",function(){
+      var card=document.getElementById("day-"+this.getAttribute("data-week-day"));
+      if(card&&card.classList.contains("collapsed")){
+        var head=card.querySelector("[data-day-toggle]"); if(head)head.click();
+      }
+    });
+  }
+  for(var xw of document.querySelectorAll("[data-crossword]")){
+    (function(root){
+      var sheet=root.querySelector("[data-xw-sheet]");
+      var inputs=[...root.querySelectorAll(".dg-xw-input")];
+      var msg=root.querySelector("[data-xw-msg]");
+      var sol=[]; try{sol=JSON.parse(root.getAttribute("data-solution")||"[]");}catch{}
+      function load(){
+        var saved=[]; try{saved=JSON.parse(localStorage.getItem("muse-dash-crossword")||"[]");}catch{}
+        inputs.forEach((input,i)=>{input.value=saved[i]||"";});
+      }
+      function save(){ try{localStorage.setItem("muse-dash-crossword",JSON.stringify(inputs.map(i=>i.value)));}catch{} }
+      root.querySelector("[data-xw-open]").addEventListener("click",function(){
+        load(); sheet.hidden=false; if(inputs[0])inputs[0].focus();
+      });
+      root.querySelector("[data-xw-close]").addEventListener("click",function(){sheet.hidden=true;});
+      inputs.forEach(function(input,i){
+        input.addEventListener("input",function(){
+          input.value=input.value.toUpperCase().replace(/[^A-Z]/g,"").slice(0,1);
+          input.classList.remove("bad","good"); save();
+          if(input.value&&inputs[i+1])inputs[i+1].focus();
+        });
+      });
+      root.querySelector("[data-xw-check]").addEventListener("click",function(){
+        var filled=0,right=0;
+        inputs.forEach(function(input,i){
+          input.classList.remove("bad","good");
+          if(!input.value)return;
+          filled++;
+          var want=(sol[Math.floor(i/4)]||"")[i%4]||"";
+          if(input.value===want){right++;input.classList.add("good");}
+          else input.classList.add("bad");
+        });
+        msg.textContent=!filled?"type some letters first.":
+          right===16?"solved — all 16 letters right.":right+" of 16 letters right so far.";
+      });
+      root.querySelector("[data-xw-clear]").addEventListener("click",function(){
+        inputs.forEach(function(input){input.value="";input.classList.remove("bad","good");});
+        try{localStorage.setItem("muse-dash-crossword","[]");}catch{}
+        msg.textContent="";
+      });
+    })(xw);
+  }
+  for(var dg of document.querySelectorAll("[data-digest]")){
+    (function(root){
+      var editions=[...root.querySelectorAll("[data-digest-edition]")];
+      var idx=editions.length-1;
+      var older=root.querySelector("[data-digest-older]");
+      var newer=root.querySelector("[data-digest-newer]");
+      function show(next){
+        idx=Math.max(0,Math.min(editions.length-1,next));
+        editions.forEach(function(ed,i){ed.hidden=i!==idx;});
+        older.disabled=idx===0; newer.disabled=idx===editions.length-1;
+        var dateEl=root.querySelector("[data-digest-date]");
+        var meta=editions[idx].querySelector(".dg-row-meta");
+        if(dateEl&&meta)dateEl.textContent=(meta.textContent||"").split(" · ")[0];
+        root.querySelector("[data-digest-count]").textContent="edition "+(idx+1)+" of "+editions.length;
+        for(var chip of root.querySelectorAll("[data-digest-arch]"))
+          chip.setAttribute("aria-pressed",String(Number(chip.getAttribute("data-digest-arch"))===idx));
+      }
+      older.addEventListener("click",function(){show(idx-1);});
+      newer.addEventListener("click",function(){show(idx+1);});
+      for(var chip of root.querySelectorAll("[data-digest-arch]"))
+        chip.addEventListener("click",function(){show(Number(this.getAttribute("data-digest-arch")));});
+      show(idx);
+    })(dg);
   }
   for(var tab of document.querySelectorAll("[data-pane-tab]")){
     tab.addEventListener("click",function(){
@@ -1398,8 +1585,21 @@ ${r.request ? `<h3>continue with Muse</h3><textarea readonly data-request-box>${
             headers:{"content-type":"application/json"},
             body:JSON.stringify({task_id:form.dataset.taskId,instruction})});
           var data=await res.json().catch(function(){return{};});
-          msg.textContent=res.ok?"dispatched — status button polls the result"
+          msg.textContent=res.ok?"dispatched — polling for the result"
             :"dispatch failed: "+(data.error||res.status);
+          if(res.ok){
+            var polls=0;
+            var timer=setInterval(async function(){
+              polls++;
+              try{
+                var r2=await fetch("/api/dispatch-status?task_id="+encodeURIComponent(form.dataset.taskId));
+                var d2=await r2.json().catch(function(){return{};});
+                var dd=d2.dispatch||{};
+                if(dd.state)msg.textContent="dispatch state: "+dd.state+(dd.report?" — "+dd.report:"");
+                if(dd.state==="done"||dd.state==="error"||polls>=40)clearInterval(timer);
+              }catch{ if(polls>=40)clearInterval(timer); }
+            },15000);
+          }
         }catch{msg.textContent="dispatch failed: network";}
       });
       var sendBtn=form.querySelector(".dispatch-send");
@@ -1459,9 +1659,11 @@ ${header}
 <section id="dashboard">${rendered}</section>
 ${footer}
 ${selector ? selectorSheetHtml() : ""}
+${hub ? customizeSheetHtml() : ""}
 <script>
 ${dashboardClientScript()}
 ${selector ? selectorScript() : ""}
+${hub ? customizeScript() : ""}
 </script>
 </main></body></html>`;
   }
@@ -1921,24 +2123,31 @@ ${themeHeadHtml(definition)}
 ${pageStyleHtml(definition)}</head>
 <body ${bodyAttrs(definition)}><main>
 ${header}
-<div id="theme-preview"><section id="dashboard">${rendered}</section></div>
+<nav class="builder-nav" aria-label="builder sections">
+<a class="btn" href="#account">account / passkey</a><a class="btn" href="#units-heading">units</a>
+<a class="btn" href="#theme-editor">theme</a><a class="btn" href="#providers-heading">providers</a>
+<a class="btn" href="#tokens-heading">tokens</a><a class="btn" href="#audit-heading">audit</a></nav>
+<section id="account" class="account-card"><h2>account / passkey</h2>
+<p class="muted">enroll a passkey on this device, then use-passkey on the login page signs in with it. passcode stays as fallback${instance.encrypted ? "; a passkey session does not unlock encrypted content yet" : ""}.</p>
+<p id="passkey-state" class="muted" role="status"></p>
+<p><button id="enroll-passkey" type="button" class="primary">enroll passkey on this device</button></p>
+<div id="passkey-list"></div>
+<form id="change-passcode-form">
+<label for="new-passcode">new passcode (sets the local verifier)</label>
+<input id="new-passcode" name="passcode" type="password" autocomplete="new-password" required minlength="8">
+<p><button type="submit">change passcode</button></p></form>
+<label><input id="auth-bridge" type="checkbox" style="width:auto;min-height:auto" ${instance.authBridge?.enabled ? "checked" : ""}>
+auth bridge on (existing dashboard passcode also logs in here)</label></section>
+<details class="builder-preview"><summary>dashboard preview (distinct from builder controls)</summary>
+<div id="theme-preview"><section id="dashboard">${rendered}</section></div></details>
 <style id="theme-preview-style"></style>
 
 ${themeEditorHtml(instance)}
 
-<h2>providers</h2>
+<h2 id="providers-heading">providers</h2>
 <p class="muted">data sources for unit bindings. credentials are references only
 (server-env name, oauth/vault/passkey ceremony) — never paste a password or token here.</p>
 <div id="provider-list"></div>
-
-<h2>account</h2>
-<form id="change-passcode-form">
-<label for="new-passcode">new passcode (sets the local verifier)</label>
-<input id="new-passcode" name="passcode" type="password" autocomplete="new-password" required minlength="8">
-<p><button type="submit">change passcode</button></p>
-</form>
-<label><input id="auth-bridge" type="checkbox" style="width:auto;min-height:auto" ${instance.authBridge?.enabled ? "checked" : ""}>
-auth bridge on (existing dashboard passcode also logs in here)</label>
 
 <h2>add task</h2>
 <form id="task-form">
@@ -1959,7 +2168,7 @@ auth bridge on (existing dashboard passcode also logs in here)</label>
 </form>
 <div id="task-list"></div>
 
-<h2>builder</h2>
+<h2 id="units-heading">builder</h2>
 <h3>catalogue</h3>
 <div id="catalogue" class="row"></div>
 <h3>units</h3>
@@ -1985,7 +2194,7 @@ auth bridge on (existing dashboard passcode also logs in here)</label>
 <label><input id="public-view" type="checkbox" style="width:auto;min-height:auto" ${instance.publicView ? "checked" : ""}>
 public view on (anyone with the link sees metadata + counts, never decrypted content)</label>
 
-<h2>tokens</h2>
+<h2 id="tokens-heading">tokens</h2>
 <form id="token-form">
 <label for="token-class">token class</label>
 <select id="token-class" name="class"><option value="task">task — read/write tasks</option>
@@ -1998,15 +2207,10 @@ public view on (anyone with the link sees metadata + counts, never decrypted con
 <div id="token-once"></div>
 <div id="token-list"></div>
 
-<h2>passkeys</h2>
-<p class="muted">enroll a passkey on this device, then use-passkey on the login page signs in with it. passcode stays as fallback${instance.encrypted ? "; a passkey session does not unlock encrypted content yet" : ""}.</p>
-<p><button id="enroll-passkey" type="button">enroll passkey on this device</button></p>
-<div id="passkey-list"></div>
-
 <h2>what the host can see</h2>
 <p>plaintext on the host: task status, priority, due date, group, timestamps, dashboard layout, token labels/scopes, audit entries. ${instance.encrypted ? "encrypted, host cannot read: task titles, bodies, notes." : "this instance is unencrypted by config: task titles, bodies, notes are plaintext."}</p>
 
-<h2>audit</h2>
+<h2 id="audit-heading">audit</h2>
 <div id="audit-list"></div>
 
 <form method="post" action="/logout"><p><button type="submit">log out</button></p></form>
@@ -2222,6 +2426,8 @@ async function refreshPasskeys() {
     card.append(revoke);
     return card;
   }) : [el("p", "no passkeys enrolled yet.", "muted")]));
+  document.getElementById("passkey-state").textContent =
+    passkeys.length ? passkeys.length + " passkey(s) enrolled on this account." : "no passkeys enrolled yet.";
 }
 const b64urlToBuf = (s) => {
   const b64 = s.replaceAll("-","+").replaceAll("_","/");
@@ -2354,8 +2560,7 @@ ${themeEditorScript()}
     const rendered = await renderSection(instance, tasks, "public");
     const { definition } = themeOf(instance);
     const hub = definition.structure === "hub";
-    // public view: pet yes, selector no (oz ruling for this slice;
-    // the original readonly selector sheet is a named delta).
+    // public view: pet + readonly theme selector, no customize.
     const header = hub
       ? hubTopbarHtml({}) + hubIntroHtml(instance, definition, { pet: true })
       : `<h1>${escapeHtml(instance.username)} dashboard</h1>
@@ -2371,14 +2576,16 @@ ${themeEditorScript()}
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${escapeHtml(instance.grammarDoc?.title || instance.username + " dashboard")}</title>
 ${ogHead(origin, "dashboard grammar", "a dashboard is a document: units, builder, templates, mcp, split-field encryption.")}
-${themeHeadHtml(definition)}
+${themeHeadHtml(definition, { selector: hub })}
 ${pageStyleHtml(definition)}</head>
 <body ${bodyAttrs(definition)}><main>
 ${header}
 <section id="dashboard">${rendered}</section>
 ${footer}
+${hub ? selectorSheetHtml() : ""}
 <script>
 ${dashboardClientScript({ dispatch: false })}
+${hub ? selectorScript({ readonly: true }) : ""}
 </script>
 </main></body></html>`;
   }

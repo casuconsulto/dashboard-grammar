@@ -144,7 +144,7 @@ const CSS = `
 .dg-pill{border:1px solid var(--dg-btn-line,currentColor);border-radius:var(--dg-radius-pill,999px);padding:.05rem .55rem;white-space:nowrap;background:transparent;color:inherit;font:inherit}
 button.dg-pill{cursor:pointer}
 button.dg-pill[aria-pressed="true"]{background:var(--dg-ink,#f2f2f2);color:var(--dg-paper,#111);font-weight:700}
-.dg-searchrow{display:flex;gap:.5rem;align-items:stretch;margin:.4rem 0 .8rem}
+.dg-filters{display:flex;gap:.5rem;align-items:center;flex-wrap:wrap;margin:.4rem 0}.dg-pills{display:flex;gap:.4rem;flex-wrap:wrap}.dg-searchrow{display:flex;gap:.5rem;align-items:stretch;margin:.4rem 0 .8rem}
 .dg-search{flex:1 1 auto;min-width:0;padding:.55rem .7rem;border:1px solid var(--dg-btn-line,currentColor);border-radius:var(--dg-radius-control,8px);background:var(--dg-card,transparent);color:inherit;font:inherit}
 .dg-search-toggle{flex:none;width:2.75rem;min-height:2.25rem;margin-left:auto;border:1px solid var(--dg-btn-line,currentColor);border-radius:var(--dg-radius-control,8px);background:var(--dg-card,transparent);color:inherit;cursor:pointer}
 .dg-tabbar{display:flex;flex-wrap:wrap;gap:.35rem;margin:.5rem 0}
@@ -196,18 +196,37 @@ button.dg-pill[aria-pressed="true"]{background:var(--dg-ink,#f2f2f2);color:var(-
  * rail column, and wide band below, when layout declares them;
  * plain stacked otherwise. unit order inside each column is doc
  * order; content and counts do not change with layout. */
-function renderPaneUnits(pane, registryMap, dataByBinding, definition) {
+function renderPaneUnits(pane, registryMap, dataByBinding, definition, bannerHtml = "") {
   if (!pane.units.length)
     return `<p class="dg-empty">${esc(statusLabel("reference", "no units yet — add one from the builder"))}</p>`;
   const rendered = new Map(pane.units.map((unit, i) =>
     [unit.id, renderUnit(unit, registryMap, dataByBinding, i)]));
   const railIds = (definition.layout?.railUnits || []).filter((id) => rendered.has(id));
   const wideIds = (definition.layout?.wideUnits || []).filter((id) => rendered.has(id));
-  if (!railIds.length && !wideIds.length)
-    return `<div class="dg-pane-plain">${pane.units.map((u) => rendered.get(u.id)).join("")}</div>`;
+  if (!railIds.length && !wideIds.length) {
+    const bannerAfter = new Set(definition.layout?.bannerAfterUnits || []);
+    let out = ""; let placed = false;
+    for (const u of pane.units) {
+      out += rendered.get(u.id);
+      if (bannerHtml && bannerAfter.has(u.id) &&
+          u.id === [...bannerAfter].filter((x) => rendered.has(x)).at(-1)) { out += bannerHtml; placed = true; }
+    }
+    return `<div class="dg-pane-plain">${bannerHtml && !placed ? bannerHtml + out : out}</div>`;
+  }
   const placed = new Set([...railIds, ...wideIds]);
   const mainIds = pane.units.map((u) => u.id).filter((id) => !placed.has(id));
-  const column = (ids) => ids.map((id) => rendered.get(id)).join("");
+  const bannerAfter = new Set(definition.layout?.bannerAfterUnits || []);
+  const column = (ids) => {
+    let out = ""; let bannerPlaced = false;
+    for (const id of ids) {
+      out += rendered.get(id);
+      if (bannerHtml && bannerAfter.has(id) && id === [...bannerAfter].filter((x) => ids.includes(x)).at(-1)) {
+        out += bannerHtml; bannerPlaced = true;
+      }
+    }
+    if (bannerHtml && !bannerPlaced && ids === mainIds) out = bannerHtml + out;
+    return out;
+  };
   return `<div class="dg-layout"><div class="dg-main-col">${column(mainIds)}</div>` +
     (railIds.length ? `<aside class="dg-rail" aria-label="rail">${column(railIds)}</aside>` : "") +
     `</div>` +
@@ -225,34 +244,45 @@ export function renderDashboard(doc, dataByBinding = {}, overlay) {
   const { definition, warnings } = resolveTheme(shell.theme);
   const counts = deriveCounts(doc, registryMap, dataByBinding);
 
+  const needs = Array.isArray(dataByBinding["groups:needs-you"]) ? dataByBinding["groups:needs-you"] : [];
+  const board = Array.isArray(dataByBinding["groups:still-on-board"]) ? dataByBinding["groups:still-on-board"] : [];
+  const hub = definition.structure === "hub";
+  const pillDefs = [["", "all"], ["needs_you", "needs you"], ["working", "in progress"],
+    ["watching", "watching"], ["waiting", "waiting"]];
+  const pillCounts = new Map(pillDefs.map(([k]) => [k, 0]));
+  for (const r of [...needs, ...board]) {
+    pillCounts.set("", pillCounts.get("") + 1);
+    if (pillCounts.has(r?.status)) pillCounts.set(r.status, pillCounts.get(r.status) + 1);
+  }
+  const bannerInner = hub
+    ? (needs.length
+      ? `<div><h2 class="dg-banner-heading">${needs.length === 1 ? "one thing needs your attention" : `${needs.length} things need your attention`}</h2>` +
+        `<p>${esc(needs.slice(0, 2).map((r) => r.title).join(" · "))}${needs.length > 2 ? ` · +${needs.length - 2} more` : ""}</p></div>` +
+        `<button type="button" class="dg-pill primary" data-status-filter="needs_you" aria-pressed="false">review ${needs.length} →</button>`
+      : `<div><h2 class="dg-banner-heading">a little room to breathe</h2><p>no items need your input in this snapshot.</p></div>`)
+    : `<h1 class="dg-banner-title">${esc(doc.title)}</h1>` +
+      `<span class="dg-pill">${esc(statusLabel("info", `${counts.items} items`))}</span>` +
+      (counts.attention
+        ? `<span class="dg-pill">${esc(statusLabel("warn", `${counts.attention} need attention`))}</span>`
+        : `<span class="dg-pill">${esc(statusLabel("ok", "nothing blocked"))}</span>`) +
+      (counts.missing ? `<span class="dg-pill">${esc(statusLabel("warn", `${counts.missing} bindings without data`))}</span>` : "");
   const banner = shell.banner === false ? "" :
-    `<header class="dg-banner ${counts.attention ? "dg-banner-attn" : "dg-banner-calm"}">` +
-    `<h1 class="dg-banner-title">${esc(doc.title)}</h1>` +
-    `<span class="dg-pill">${esc(statusLabel("info", `${counts.items} items`))}</span>` +
-    (counts.attention
-      ? `<span class="dg-pill">${esc(statusLabel("warn", `${counts.attention} need attention`))}</span>`
-      : `<span class="dg-pill">${esc(statusLabel("ok", "nothing blocked"))}</span>`) +
-    (counts.missing
-      ? `<span class="dg-pill">${esc(statusLabel("warn", `${counts.missing} bindings without data`))}</span>`
-      : "") +
-    counts.statusPills.map(([status, n]) =>
-      `<button type="button" class="dg-pill" data-status-pill="${esc(status)}" ` +
-      `data-status-filter="${esc(status)}" aria-pressed="false" ` +
-      `aria-label="filter by ${esc(status.replaceAll("_", " "))}">` +
-      `${esc(statusText(status))} (${n})</button>`).join("") +
+    (hub ? `<h2 class="dg-section-heading">here's what i'm doing</h2>` +
+      `<p class="dg-row-meta">${needs.length + board.length} things i'm keeping track of for you.</p>` : "") +
+    `<header class="dg-banner ${needs.length || counts.attention ? "dg-banner-attn" : "dg-banner-calm"}">${bannerInner}</header>` +
+    `<div class="dg-filters"><div class="dg-pills" role="group" aria-label="filter by status">` +
+    pillDefs.filter(([k]) => k === "" || pillCounts.get(k) > 0).map(([k, label]) =>
+      `<button type="button" class="dg-pill" data-status-pill="${esc(k)}" data-status-filter="${esc(k)}" aria-pressed="${k === ""}">${esc(label)} (${pillCounts.get(k)})</button>`).join("") +
+    `</div>` +
     (shell.search === false ? "" :
-      `<button type="button" class="dg-search-toggle" data-search-toggle ` +
-      `aria-expanded="false" aria-label="search">⌕</button>`) +
-    `</header>`;
-
-  const search = shell.search === false ? "" :
-    (shell.banner === false
-      ? `<div class="dg-searchrow"><button type="button" class="dg-search-toggle" data-search-toggle ` +
-        `aria-expanded="false" aria-label="search">⌕</button></div>`
-      : "") +
-    `<div class="dg-searchrow" data-search-row hidden>` +
-    `<input class="dg-search" type="search" data-search-input placeholder="search" aria-label="search dashboard">` +
+      `<button type="button" class="dg-search-toggle" data-search-toggle aria-expanded="false" aria-label="search">⌕</button>`) +
     `</div>`;
+  const search = shell.search === false ? "" :
+    `<div class="dg-searchrow" data-search-row hidden>` +
+    `<input class="dg-search" type="search" data-search-input placeholder="find something i'm tracking…" aria-label="find something i'm tracking">` +
+    `</div><div class="dg-empty-state" data-empty-state hidden><h3>a little space for what's next.</h3>` +
+    `<p>nothing matches this view right now.</p><button type="button" data-clear-filter>choose something to track</button></div>`;
+  const bannerBlock = banner + search;
 
   const tabbar = doc.panes.length > 1
     ? `<div class="dg-tabbar" role="tablist" aria-label="dashboard panes">` +
@@ -265,7 +295,7 @@ export function renderDashboard(doc, dataByBinding = {}, overlay) {
 
   const panes = doc.panes.map((pane, i) =>
     `<div class="dg-pane" data-pane="${esc(pane.id)}" role="tabpanel" aria-label="${esc(pane.label)}"${i === 0 ? "" : " hidden"}>` +
-    renderPaneUnits(pane, registryMap, dataByBinding, definition) +
+    renderPaneUnits(pane, registryMap, dataByBinding, definition, i === 0 ? bannerBlock : "") +
     `</div>`).join("");
 
   const scope = `.dg-theme-${definition.name}`;
@@ -274,5 +304,5 @@ export function renderDashboard(doc, dataByBinding = {}, overlay) {
   return `<div class="dg dg-theme-${esc(definition.name)} dg-structure-${esc(definition.structure)}" ` +
     `data-dashboard="${esc(doc.name)}" data-theme-name="${esc(definition.name)}">` +
     `<style>${CSS}\n${themeFragmentCss(definition, scope)}</style>` +
-    `${warningComments}${banner}${search}${tabbar}${panes}</div>`;
+    `${warningComments}${tabbar}${panes}</div>`;
 }

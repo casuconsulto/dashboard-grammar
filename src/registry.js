@@ -243,6 +243,15 @@ function digestList(data, settings = {}) {
 
 const rowMeta = (r) => [r?.status ? statusText(r.status) : "", priorityText(r?.priority),
   r?.tag ?? r?.area ?? "", r?.date ?? r?.due ?? ""].filter(Boolean).join(" · ");
+const rowPills = (r) => {
+  const pills = [];
+  if (r?.status) pills.push(`<span class="dg-status-pill" data-status="${esc(r.status)}">${esc(statusText(r.status))}</span>`);
+  if (r?.priority === "high" || r?.priority === "low")
+    pills.push(`<span class="dg-status-pill" data-priority="${esc(r.priority)}">${esc(priorityText(r.priority))}</span>`);
+  if (r?.dispatch_state) pills.push(`<span class="dg-status-pill" data-dispatch="${esc(r.dispatch_state)}">■ dispatch: ${esc(r.dispatch_state)}</span>`);
+  if (r?.date ?? r?.due) pills.push(`<span class="dg-row-meta">${esc(r.date ?? r.due)}</span>`);
+  return pills.length ? `<span class="dg-row-pills">${pills.join("")}</span>` : "";
+};
 
 function groupedList(data, settings = {}) {
   const rows = asList(data);
@@ -254,7 +263,8 @@ function groupedList(data, settings = {}) {
     if (!groups.has(group)) groups.set(group, []);
     groups.get(group).push(r);
   }
-  return `<div class="dg-grouped">` + [...groups.entries()].map(([group, items]) => {
+  const variant = settings.variant === "board" ? "board" : "cards";
+  return `<div class="dg-grouped dg-grouped-${variant}">` + [...groups.entries()].map(([group, items]) => {
     const shown = items;
     const note = items.find((r) => r?.groupNote)?.groupNote;
     const lines = shown.map((r, ri) =>
@@ -262,14 +272,19 @@ function groupedList(data, settings = {}) {
       (r?.taskId
         ? `<button type="button" class="dg-row-title dg-entry-open" data-entry-open="${esc(r.taskId)}" aria-haspopup="dialog">${esc(titleOf(r))}</button>`
         : `<span class="dg-row-title">${esc(titleOf(r))}</span>`) +
-      (detailOf(r) ? `<span class="dg-row-detail">${esc(detailOf(r))}</span>` : "") +
-      (rowMeta(r) ? `<span class="dg-row-meta">${esc(rowMeta(r))}</span>` : "") + `</li>`).join("");
+      (detailOf(r) ? `<span class="dg-row-detail dg-clamp">${esc(detailOf(r))}</span>` : "") +
+      rowPills(r) + `</li>`).join("");
     const more = items.length > perGroup
-      ? `<p><button type="button" class="dg-expand" data-expand-rows aria-expanded="false">▸ ${items.length - perGroup} more in ${esc(group)}</button></p>` : "";
-    return `<div class="dg-digest-group"><h3 class="dg-group-title">` +
-      `${esc(statusLabel("reference", group))} (${items.length} ${items.length === 1 ? "item" : "items"})</h3>` +
-      `<ul class="dg-list dg-grouped-list">${lines}</ul>${more}` +
-      (note ? `<p class="dg-row-detail">${esc(note)}</p>` : "") + `</div>`;
+      ? `<p><button type="button" class="dg-expand" data-expand-rows aria-expanded="false" data-more-label="▸ show ${items.length - perGroup} more">▸ show ${items.length - perGroup} more</button></p>` : "";
+    const tone = items.find((r) => r?.groupTone)?.groupTone || "";
+    return `<div class="dg-digest-group" data-group="${esc(group)}">` +
+      `<button type="button" class="dg-group-head" data-group-collapse aria-expanded="true">` +
+      `<span class="dg-isq ${esc(tone)}" aria-hidden="true">▸</span>` +
+      `<span class="dg-group-title">${esc(group)}</span>` +
+      `<span class="dg-unit-count">${items.length} ${items.length === 1 ? "item" : "items"}</span>` +
+      `<span class="dg-chev" aria-hidden="true">▾</span></button>` +
+      `<div data-group-body><ul class="dg-list dg-grouped-list">${lines}</ul>${more}` +
+      (note ? `<p class="dg-row-detail dg-group-note">${esc(note)}</p>` : "") + `</div></div>`;
   }).join("") + `</div>`;
 }
 
@@ -389,7 +404,7 @@ function multiAxisSeries(data, settings = {}) {
     const shown = `${value} / ${max}`;
     return `<button type="button" class="dg-pill dg-readout-cell" data-axis="${esc(axis.key)}" data-axis-solo="${esc(axis.key)}" aria-pressed="false" data-polarity="${esc(axis.polarity || "pos")}" ${searchAttrs(`${axis.label} ${shown}`)}>` +
       `<b class="dg-readout-value">${esc(value)}</b>` +
-      `<span class="dg-readout-label">${esc(glyph)} ${esc(axis.label)} / ${esc(max)}</span></button>`;
+      `<span class="dg-readout-label"><span class="dg-swatch" style="background:${esc(axis.color || "currentColor")}"></span>${esc(glyph)} ${esc(axis.label)} / ${esc(max)}</span></button>`;
   }).join("");
   const pos = axes.filter((a) => a.polarity !== "neg");
   const neg = axes.filter((a) => a.polarity === "neg");
@@ -414,7 +429,7 @@ function multiAxisSeries(data, settings = {}) {
   let svg = `<svg viewBox="0 0 ${width} ${height}" width="100%" role="img" ` +
     `aria-label="${esc(axes.map((a, i) => `${a.label} latest ${latest[i] ? latest[i].v : "no data"}`).join(", "))}" ` +
     `preserveAspectRatio="xMinYMin meet">`;
-  for (const v of [0, max / 2, max]) {
+  for (const v of [0, max * .2, max * .4, max * .6, max * .8, max]) {
     if (pos.length) svg += `<text x="30" y="${yFor(pos[0], v) + 4}" class="dg-svg-label" text-anchor="end">${esc(v)}</text>` +
       `<line x1="44" y1="${yFor(pos[0], v)}" x2="${width - 12}" y2="${yFor(pos[0], v)}" stroke="currentColor" stroke-opacity=".25"></line>`;
     if (neg.length) svg += `<text x="30" y="${yFor(neg[0], v) + 4}" class="dg-svg-label" text-anchor="end">${esc(v)}</text>` +
@@ -443,7 +458,11 @@ function multiAxisSeries(data, settings = {}) {
     entries.forEach((entry, i) => {
       const v = valueOf(entry, axis);
       if (v === null) return;
-      svg += `<text x="${x(i).toFixed(1)}" y="${yFor(axis, Math.max(0, Math.min(max, v))).toFixed(1)}" ` +
+      const cy = yFor(axis, Math.max(0, Math.min(max, v)));
+      svg += `<circle cx="${x(i).toFixed(1)}" cy="${cy.toFixed(1)}" r="3.5" class="dg-dot" hidden ` +
+        `data-axis-series="${esc(axis.key)}" fill="${esc(axis.color || "currentColor")}"><title>${esc(axis.label)} ${esc(v)} · ${esc(entry?.date ?? "")}</title></circle>` +
+        `<text x="${(x(i) + 6).toFixed(1)}" y="${(cy - 6).toFixed(1)}" class="dg-svg-value" data-axis-series="${esc(axis.key)}" fill="${esc(axis.color || "currentColor")}">${esc(v)}</text>` +
+        `<text x="${x(i).toFixed(1)}" y="${cy.toFixed(1)}" ` +
         `class="dg-svg-label dg-marker" data-axis-series="${esc(axis.key)}" text-anchor="middle"><title>${esc(axis.label)} ${esc(v)} · ${esc(entry?.date ?? "")}</title>${esc(axis.glyph || "▸")}</text>`;
     });
   });
@@ -461,25 +480,149 @@ function multiAxisSeries(data, settings = {}) {
   const avg = statLine("averages", (vals) => (vals.reduce((a, b) => a + b, 0) / vals.length).toFixed(1));
   const high = statLine("highest", (vals) => String(Math.max(...vals)));
   const recentCount = Number.isFinite(settings.recent) ? Math.max(0, Math.floor(settings.recent)) : 5;
-  const scoredEntries = entries.filter((entry) =>
-    axes.some((axis) => valueOf(entry, axis) !== null));
-  const recent = scoredEntries.slice(-recentCount).reverse().map((entry) => {
-    const scored = axes.map((axis) => {
-      const v = valueOf(entry, axis);
-      return v === null ? "" : `${axis.glyph || "▸"} ${axis.label} ${v}`;
-    }).filter(Boolean).join(" · ");
-    return `<li class="dg-row" ${searchAttrs(`${entry?.date ?? ""} ${scored}`)}>` +
-      `<span class="dg-row-meta">${esc(entry?.date ?? "")}${entry?.time ? ` ${esc(entry.time)}` : ""}</span>` +
-      `<span class="dg-row-detail">${esc(scored || "no scores")}</span>` +
-      (entry?.detail ? `<span class="dg-row-detail">${esc(entry.detail)}</span>` : "") + `</li>`;
+  const scoredStr = (entry) => axes.map((axis) => {
+    const v = valueOf(entry, axis);
+    return v === null ? "" : `${axis.glyph || "▸"} ${axis.label} ${v}`;
+  }).filter(Boolean).join(" · ");
+  const dayId = (entry) => `day-${entry?.date ?? ""}`;
+  const lastDays = entries.slice(-recentCount);
+  const dayCards = lastDays.map((entry) => {
+    const pems = entry?.pems && typeof entry.pems === "object" ? entry.pems : {};
+    const pemsRows = ["Physical", "Emotional", "Mental", "Spiritual"].map((k) =>
+      `<div class="dg-field"><dt>${esc(k.toLowerCase())}</dt><dd>${esc(pems[k] ?? "")}</dd></div>`).join("");
+    const ctxLines = axes.map((axis) => entry?.context?.[axis.key]
+      ? `<p class="dg-row-detail">${esc(axis.glyph || "▸")} ${esc(axis.label)}: ${esc(entry.context[axis.key])}</p>` : "").join("");
+    const problems = asList(entry?.problems).map((pr) => {
+      const text = typeof pr === "string" ? pr : (pr?.text || pr?.title || "");
+      const status = typeof pr === "object" ? (pr?.status || "unknown") : "unknown";
+      const extra = typeof pr === "object" ? [
+        pr?.cause ? `cause: ${pr.cause}` : "", pr?.action ? `action: ${pr.action}` : "",
+        pr?.note || "",
+        ...asList(pr?.followups).map((f) => `${f?.time || ""} — ${f?.note || f?.tried || ""}`),
+      ].filter(Boolean) : [];
+      return `<li class="dg-row"><span class="dg-row-detail">${esc(text)}</span>` +
+        `<span class="dg-status-pill" data-problem-status="${esc(status)}">${esc(status)}</span>` +
+        extra.map((x) => `<span class="dg-row-detail">${esc(x)}</span>`).join("") + `</li>`;
+    }).join("");
+    return `<section class="dg-day-card collapsed" id="${esc(dayId(entry))}">` +
+      `<button type="button" class="dg-day-head" data-day-toggle aria-expanded="false">` +
+      `<span>${esc(entry?.date ?? "")}${entry?.time ? ` · ${esc(entry.time)}` : ""}</span>` +
+      `<span class="dg-row-meta">${esc(scoredStr(entry) || "no scores")}</span><span aria-hidden="true">▾</span></button>` +
+      `<div data-day-body hidden>` +
+      (entry?.detail ? `<p class="dg-row-detail">note: ${esc(entry.detail)}</p>` : "") + ctxLines +
+      `<dl class="dg-record dg-readout-fields">${pemsRows}</dl>` +
+      (entry?.process ? `<div class="dg-process"><p class="dg-kicker">process</p><p>${esc(entry.process)}</p></div>` : "") +
+      (problems ? `<div class="dg-problems"><p class="dg-kicker">problems</p><ul class="dg-list">${problems}</ul></div>` : "") +
+      `</div></section>`;
   }).join("");
+  // week strip: last 7 calendar days ending at latest entry/range end
+  const rangeEnd = entries[entries.length - 1]?.range?.end || entries[entries.length - 1]?.date || "";
+  const endMs = Date.parse(rangeEnd + "T12:00:00Z");
+  const weekStrip = Number.isFinite(endMs) ? `<div class="dg-week-strip" aria-label="last seven days">` +
+    Array.from({ length: 7 }, (_, i) => {
+      const d = new Date(endMs - (6 - i) * 86400000);
+      const iso = d.toISOString().slice(0, 10);
+      const entry = [...entries].reverse().find((e) => e?.date === iso);
+      const dep = entry ? valueOf(entry, axes.find((a) => a.key === "depression") || axes[0]) : null;
+      const label = entry ? (scoredStr(entry) || "no scores") : "no check-in";
+      return `<a class="dg-week-day" href="#day-${iso}" data-week-day="${iso}">` +
+        `<span>${esc(iso.slice(5))}</span><span class="dg-row-meta">${esc(label)}</span>` +
+        (dep !== null && dep !== undefined ? `<span class="dg-dep-bar" style="width:${dep * 10}%"></span>` : "") + `</a>`;
+    }).join("") + `</div>` : "";
+  const openProblems = entries.flatMap((entry) => asList(entry?.problems)
+    .filter((pr) => typeof pr === "object" && pr?.status === "open")
+    .map((pr) => ({ date: entry.date, text: pr.text || pr.title || "" })));
+  const stillOpen = openProblems.length
+    ? `<div class="dg-still-open"><h3 class="dg-group-title">still open</h3><ul class="dg-list">` +
+      openProblems.map((pr) => `<li class="dg-row"><a href="#day-${esc(pr.date)}" data-week-day="${esc(pr.date)}">${esc(pr.date)}</a>` +
+        `<span class="dg-row-detail">— ${esc(pr.text)}</span></li>`).join("") + `</ul></div>` : "";
+  const latestPemsEntry = [...entries].reverse().find((e) => e?.pems);
+  const latestPems = latestPemsEntry ? `<div class="dg-latest-readout"><h3 class="dg-group-title">latest — ${esc(latestPemsEntry.date ?? "")}</h3>` +
+    `<dl class="dg-record dg-readout-fields">${["Physical", "Emotional", "Mental", "Spiritual"].map((k) =>
+      `<div class="dg-field"><dt>${esc(k.toLowerCase())}</dt><dd>${esc(latestPemsEntry.pems[k] ?? "")}</dd></div>`).join("")}</dl></div>` : "";
   return `<figure class="dg-multi-axis"><div class="dg-chip-row dg-readout">${chips}</div>` +
-    `<p><button type="button" data-markers-toggle aria-pressed="true">markers: emoji</button></p>${svg}` +
+    `<p><button type="button" data-axis-all aria-pressed="true">all</button> ` +
+    `<button type="button" data-markers-toggle aria-pressed="true">markers: emoji</button></p>${svg}` +
     (avg ? `<figcaption class="dg-row-meta">${esc(avg)}</figcaption>` : "") +
     (high ? `<figcaption class="dg-row-meta">${esc(high)}</figcaption>` : "") +
     `<figcaption class="dg-row-meta">${esc(statusLabel("reference",
       `${entries.length} check-ins · gaps are unscored, never zero · axes told apart by glyph, label, and dash`))}</figcaption>` +
-    (recent ? `<ul class="dg-list">${recent}</ul>` : "") + `</figure>`;
+    latestPems + weekStrip + stillOpen +
+    (dayCards ? `<h3 class="dg-group-title">last few days</h3><div class="dg-day-cards">${dayCards}</div>` : "") +
+    `</figure>`;
+}
+
+function crosswordUnit(data, settings = {}) {
+  const grid = asList(data?.grid).map(String);
+  const across = asList(data?.across).map(String);
+  const down = asList(data?.down).map(String);
+  if (!grid.length) return emptyHtml(settings, "no crossword today");
+  const preview = Array.from({ length: 16 }, () => `<span class="dg-xw-cell"></span>`).join("");
+  const inputs = Array.from({ length: 16 }, (_, i) =>
+    `<input class="dg-xw-input" data-xw-i="${i}" maxlength="1" autocomplete="off" aria-label="row ${Math.floor(i / 4) + 1} column ${i % 4 + 1}">`).join("");
+  return `<div class="dg-crossword" data-crossword data-solution="${esc(JSON.stringify(grid))}">` +
+    `<div class="dg-xw-preview" aria-hidden="true">${preview}</div>` +
+    `<p class="dg-row-meta">4 × 4 · a minute for you</p>` +
+    `<p><button type="button" data-xw-open>play</button></p>` +
+    `<div class="dg-xw-sheet" data-xw-sheet hidden>` +
+    `<p class="dg-kicker">a small pause</p><h3>mini crossword</h3>` +
+    `<p class="dg-row-meta">4 × 4 · a minute for you</p>` +
+    `<div class="dg-xw-grid">${inputs}</div>` +
+    `<div class="dg-xw-clues"><div><h4>across</h4>${across.map((c) => `<p>${esc(c)}</p>`).join("")}</div>` +
+    `<div><h4>down</h4>${down.map((c) => `<p>${esc(c)}</p>`).join("")}</div></div>` +
+    `<p><button type="button" class="primary" data-xw-check>check answers</button> ` +
+    `<button type="button" data-xw-clear>clear puzzle</button> ` +
+    `<button type="button" data-xw-close>close</button></p>` +
+    `<p class="dg-row-meta" data-xw-msg role="status"></p></div></div>`;
+}
+
+function digestEdition(data, settings = {}) {
+  const editions = asList(data?.editions).length ? asList(data.editions) : (data ? [data] : []);
+  const archive = asList(data?.archive).length ? asList(data.archive) : asList(settings.archive);
+  if (!editions.length) return emptyHtml(settings, "no digest edition");
+  const renderEdition = (ed, idx) => {
+    const stories = asList(ed.stories); const projects = asList(ed.projects);
+    const storyLine = (st, i) => `<li class="dg-row"${i >= 5 ? " hidden data-expandable-row" : ""} ${searchAttrs(`${st.title} ${st.detail} ${st.source}`)}>` +
+      `<span class="dg-row-meta">${esc(st.rank ?? i + 1)}.</span>` +
+      (st.url ? `<a class="dg-row-title" href="${esc(st.url)}" target="_blank" rel="noopener">${esc(st.title)}</a>`
+        : `<span class="dg-row-title">${esc(st.title)}</span>`) +
+      `<span class="dg-status-pill" data-source="${esc(String(st.source || "").toLowerCase().includes("lob") ? "lob" : "hn")}">${esc(st.source || "digest")}</span>` +
+      (st.meta ? `<span class="dg-row-meta">${esc(st.meta)}</span>` : "") +
+      (st.detail ? `<span class="dg-row-detail">${esc(st.detail)}</span>` : "") +
+      (st.keyDetail ? `<span class="dg-row-detail">key detail: ${esc(st.keyDetail)}</span>` : "") +
+      (st.url ? `<a href="${esc(st.url)}" target="_blank" rel="noopener">read the article</a>` : "") +
+      (st.discussionUrl ? `<a href="${esc(st.discussionUrl)}" target="_blank" rel="noopener">discussion</a>` : "") + `</li>`;
+    const projLine = (pr, i) => `<li class="dg-row"${i >= 5 ? " hidden data-expandable-row" : ""}>` +
+      (pr.url ? `<a class="dg-row-title" href="${esc(pr.url)}" target="_blank" rel="noopener">${esc(pr.title)}</a>`
+        : `<span class="dg-row-title">${esc(pr.title)}</span>`) +
+      (pr.detail ? `<span class="dg-row-detail">${esc(pr.detail)}</span>` : "") + `</li>`;
+    return `<section data-digest-edition="${idx}"${idx === editions.length - 1 ? "" : " hidden"}>` +
+      `<p class="dg-row-meta">${esc(ed.date || "")} · ${stories.length} stories · ${projects.length} projects</p>` +
+      (ed.overview ? `<p>${esc(ed.overview)}</p>` : "") +
+      (ed.notes ? `<p class="dg-banner dg-banner-attn">edition notes: ${esc(ed.notes)}</p>` : "") +
+      `<ul class="dg-list">${stories.map(storyLine).join("")}</ul>` +
+      (stories.length > 5 ? `<p><button type="button" data-expand-rows aria-expanded="false" data-more-label="▸ show ${stories.length - 5} more">▸ show ${stories.length - 5} more</button></p>` : "") +
+      `<h3 class="dg-group-title">projects &amp; repos</h3>` +
+      (projects.length ? `<ul class="dg-list">${projects.map(projLine).join("")}</ul>` : `<p class="dg-empty">no projects in this edition.</p>`) +
+      (projects.length > 5 ? `<p><button type="button" data-expand-rows aria-expanded="false" data-more-label="▸ show ${projects.length - 5} more">▸ show ${projects.length - 5} more</button></p>` : "") +
+      `</section>`;
+  };
+  const archiveChips = archive.map((a) => {
+    const idx = editions.findIndex((ed) => ed.date === a.date);
+    const label = a.label || [a.date, a.storyCount != null ? `${a.storyCount} stories` : "",
+      a.projectCount != null ? `${a.projectCount} projects` : ""].filter(Boolean).join(" · ");
+    return idx >= 0
+      ? `<button type="button" class="dg-pill" data-digest-arch="${idx}" aria-pressed="${idx === editions.length - 1}">${esc(label)}</button>`
+      : `<span class="dg-pill">${esc(label)}</span>`;
+  }).join("");
+  return `<div class="dg-digest-edition" data-digest>` +
+    `<div class="dg-digest-nav row"><button type="button" data-digest-older ${editions.length < 2 ? "disabled" : ""}>← older</button>` +
+    `<span data-digest-date>${esc(editions[editions.length - 1].date || "")}</span>` +
+    `<button type="button" data-digest-newer disabled>newer →</button>` +
+    `<span class="dg-row-meta" data-digest-count>edition ${editions.length} of ${editions.length}</span></div>` +
+    editions.map(renderEdition).join("") +
+    (archiveChips ? `<h3 class="dg-group-title">archive</h3><div class="dg-chip-row">${archiveChips}</div>` : "") +
+    `</div>`;
 }
 
 const commonSettings = {
@@ -595,6 +738,7 @@ export const globalRegistry = {
     dataShape: "list-of-records",
     settings: {
       limit: { type: "number", default: 5, label: "rows shown per group" },
+      variant: { type: "string", default: "cards", label: "cards | board" },
       emptyText: commonSettings.emptyText,
     },
     render: groupedList,
@@ -667,6 +811,27 @@ export const globalRegistry = {
       emptyText: commonSettings.emptyText,
     },
     render: multiAxisSeries,
+  },
+  "crossword": {
+    id: "crossword",
+    purpose: "interactive 4x4 mini crossword: preview, play sheet, check/clear, local progress",
+    when: "a small pause unit with a daily puzzle",
+    how: "record {grid: string[4] solution rows, across: string[], down: string[]}; letters persist client-side",
+    shadow: "solution printed as text; static record card",
+    dataShape: "record",
+    settings: { emptyText: commonSettings.emptyText },
+    render: crosswordUnit,
+  },
+  "digest-edition": {
+    id: "digest-edition",
+    purpose: "digest edition with older/newer navigation, stories, projects, archive chips",
+    when: "daily digest with previous edition retained",
+    how: "record {editions: [{date,overview,notes,stories,projects}]}; settings.archive chips",
+    shadow: "archive counts with no navigation; stories grouped away from rank order",
+    dataShape: "record",
+    settings: { archive: { type: "array", default: [], label: "archive entries" },
+      emptyText: commonSettings.emptyText },
+    render: digestEdition,
   },
 };
 

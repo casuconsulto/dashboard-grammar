@@ -254,7 +254,7 @@ describe("theme api + pages", () => {
     joeCookie = await login("joe", "joe-passcode-1234");
   });
 
-  test("authed hub dashboard: topbar, pet, selector; public: pet, no selector; login default", async () => {
+  test("authed hub dashboard: topbar, pet, selector; public: pet, readonly selector; login default", async () => {
     const dash = await (await req("/", { cookie: ozCookie })).text();
     expect(dash).toContain('class="theme-hub"');
     expect(dash).toContain('id="themeBtn"');
@@ -269,9 +269,10 @@ describe("theme api + pages", () => {
 
     const pub = await (await req("/view/oz")).text();
     expect(pub).toContain("data-casu-pet");
-    expect(pub).not.toContain("CasuThemes.mount");
-    expect(pub).not.toContain('id="themeBtn"');
-    expect(pub).not.toContain("selector.js");
+    expect(pub).toContain("CasuThemes.mount");
+    expect(pub).toContain("readonly:true");
+    expect(pub).toContain('id="themeBtn"');
+    expect(pub).not.toContain('id="customizeBtn"');
 
     const loginPage = await (await req("/login")).text();
     expect(loginPage).not.toContain("theme-hub");

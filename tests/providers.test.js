@@ -93,10 +93,10 @@ describe("payload mapping", () => {
     expect(data["checkins:axes"][0].values.cravings).toBe(2);
     expect(data["affect:readout"].friction).toBe("70%");
     expect(data["affect:readout"].agreement).toBe("40%");
-    expect(data["crossword:today"].grid).toContain("CARD");
+    expect(data["crossword:today"].grid).toEqual(expect.arrayContaining([expect.stringContaining("CARD")]));
     expect(data["travel:today"][0].legs[0].text).toContain("bus 7");
     expect(data["travel:today"][0].legs[1].status).toBe("unverified");
-    expect(data["digest:edition"].stories).toBe("1 story");
+    expect(data["digest:edition"].stories.length).toBe(1); expect(data["digest:edition"].editions.length).toBeGreaterThan(0);
     expect(data["digest:archive"][0].label).toContain("2026-12-28");
   });
   test("public mapping carries no authed material; scrub is second layer", () => {

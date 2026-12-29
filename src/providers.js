@@ -241,7 +241,7 @@ export function streakDay(startStr, now = new Date()) {
   return n > 0 ? n : null;
 }
 
-const PRIORITY_RANK = { high: 0, normal: 1, none: 2, low: 3 };
+const PRIORITY_RANK = { high: 0, normal: 1, none: 1, low: 2 };
 function byPriority(a, b) {
   return (PRIORITY_RANK[a.priority] ?? 2) - (PRIORITY_RANK[b.priority] ?? 2);
 }
@@ -261,7 +261,8 @@ function groupRecords(data, audience, wantNeedsYou) {
         status: it.status, priority: it.priority || "none",
         date: it.date || "", group: g.area || "items",
       };
-      if (g.tone) rec.groupNote = g.tone;
+      if (g.note) rec.groupNote = g.note;
+      if (g.tone) rec.groupTone = g.tone;
       if (it.source && typeof it.source === "object")
         rec.source = { label: it.source.label || "source", url: it.source.url || "" };
       if (audience === "authed") {
@@ -331,17 +332,45 @@ export function mapDashboardPayload(data, { audience = "authed", now = new Date(
   };
 
   const entries = Array.isArray(d.cadpems?.entries) ? d.cadpems.entries : [];
-  out["checkins:axes"] = entries.map((e) => {
-    const values = {};
-    for (const [dim, key] of Object.entries(AXIS_KEYS)) {
-      const v = e.scores?.[dim];
-      values[key] = Number.isFinite(v) ? v : null; // null = gap glyph + dash, never zero
+  const scoreOf = (e, dim) => {
+    const bags = [e.scores, e.CADS, e.CAD, e];
+    for (const bag of bags) {
+      if (!bag || typeof bag !== "object") continue;
+      for (const key of [dim, dim.toLowerCase(), dim === "Discontent" ? "Skip" : null].filter(Boolean)) {
+        const v = bag[key];
+        if (Number.isFinite(v)) return v;
+      }
     }
-    const time = typeof e.timestamp === "string" && e.timestamp.includes("T")
-      ? e.timestamp.slice(11, 16) : (e.time || "");
-    const rec = { date: e.date, time, timestamp: e.timestamp || "", values };
-    const note = typeof e.note === "string" ? e.note : "";
-    if (note) rec.detail = note;
+    return null;
+  };
+  const contextOf = (e, dim) => {
+    const bags = [e.CADS, e.CAD, e.scores, e];
+    for (const bag of bags) {
+      if (!bag || typeof bag !== "object") continue;
+      for (const suffix of ["_context", "_note", "_addendum"]) {
+        for (const key of [dim + suffix, dim.toLowerCase() + suffix,
+          dim === "Discontent" ? "Skip" + suffix : null].filter(Boolean)) {
+          if (typeof bag[key] === "string" && bag[key]) return bag[key];
+        }
+      }
+    }
+    return "";
+  };
+  out["checkins:axes"] = entries.map((e) => {
+    const values = {}; const context = {};
+    for (const [dim, key] of Object.entries(AXIS_KEYS)) {
+      values[key] = scoreOf(e, dim); // null = gap glyph + dash, never zero
+      const ctx = contextOf(e, dim);
+      if (ctx) context[key] = ctx;
+    }
+    const time = e.time || (typeof e.timestamp === "string" && e.timestamp.includes("T")
+      ? e.timestamp.slice(11, 16) : "");
+    const rec = { date: e.date, time, timestamp: e.timestamp || "", values, context,
+      range: d.cadpems?.range || null, missed: d.cadpems?.missed || [] };
+    if (typeof e.note === "string" && e.note) rec.detail = e.note;
+    if (e.PEMS && typeof e.PEMS === "object") rec.pems = e.PEMS;
+    if (typeof e.process === "string" && e.process) rec.process = e.process;
+    if (Array.isArray(e.problems) && e.problems.length) rec.problems = e.problems;
     return rec;
   });
 
@@ -389,10 +418,19 @@ export function mapDashboardPayload(data, { audience = "authed", now = new Date(
     return rec;
   });
 
-  out["projects:in-motion"] = (Array.isArray(d.projects) ? d.projects : []).map((p) => ({
-    id: p.id, title: p.title || "", detail: p.where || "", status: p.status,
-    tag: p.area || "", date: p.date || "", stall: p.stall || null,
-  }));
+  out["projects:in-motion"] = (Array.isArray(d.projects) ? d.projects : []).map((p) => {
+    const rec = { id: p.id, title: p.title || "", detail: p.where || p.summary || "",
+      details: p.details || "", status: p.status, priority: p.priority || "none",
+      tag: p.area || "", date: p.date || "", stall: p.stall || null };
+    if (audience === "authed") {
+      rec.taskId = p.id; rec.request = p.request || "";
+      rec.dispatch_state = p.dispatch_state ?? null;
+      rec.dispatch_job_id = p.dispatch_job_id ?? null;
+      rec.dispatch_report = p.dispatch_report || "";
+      rec.dispatch_updated_at = p.dispatch_updated_at ?? null;
+    }
+    return rec;
+  });
 
   out["repos:all"] = (Array.isArray(d.github) ? d.github : []).map((r) => ({
     title: r.name || "", detail: r.description || "", source: r.language || "",
@@ -402,41 +440,53 @@ export function mapDashboardPayload(data, { audience = "authed", now = new Date(
   }));
 
   const digest = d.digest || {};
-  const edition = digest.edition || {};
-  const stories = Array.isArray(edition.stories) ? edition.stories : [];
-  const dprojects = Array.isArray(edition.projects) ? edition.projects : [];
-  out["digest:edition"] = {
-    date: edition.date || "",
-    overview: edition.overview || edition.summary || "",
-    stories: `${stories.length} ${stories.length === 1 ? "story" : "stories"}`,
-    projects: `${dprojects.length} ${dprojects.length === 1 ? "project" : "projects"}`,
+  const mapEdition = (edition) => {
+    if (!edition || typeof edition !== "object") return null;
+    const stories = Array.isArray(edition.stories) ? edition.stories : [];
+    const dprojects = Array.isArray(edition.projects) ? edition.projects : [];
+    return {
+      date: edition.date || "", generatedAt: edition.generatedAt || "",
+      overview: edition.overview || edition.summary || "",
+      notes: edition.notes || null,
+      stories: stories.map((st, i) => ({
+        id: st.id || "", rank: Number.isFinite(st.rank) ? st.rank : i + 1,
+        title: st.title || st.headline || "", detail: st.summary || st.detail || "",
+        source: st.source || "digest", keyDetail: st.keyDetail || "",
+        discussionUrl: st.discussionUrl || "", category: st.category || "",
+        meta: [st.points != null ? `${st.points} points` : "",
+          st.comments != null ? `${st.comments} comments` : "", st.meta || ""]
+          .filter(Boolean).join(" · "),
+        url: st.url || "",
+      })),
+      projects: dprojects.map((pr) => ({
+        id: pr.id || "", title: pr.title || pr.name || "",
+        detail: pr.summary || pr.detail || pr.description || "", url: pr.url || "",
+      })),
+    };
   };
-  out["digest:stories"] = stories.map((s, i) => ({
-    rank: Number.isFinite(s.rank) ? s.rank : i + 1,
-    title: s.title || s.headline || "", detail: s.summary || s.detail || "",
-    source: s.source || "digest",
-    meta: [s.points != null ? `${s.points} points` : "",
-      s.comments != null ? `${s.comments} comments` : "", s.meta || ""]
-      .filter(Boolean).join(" · "),
-    url: s.url || "",
-  }));
-  out["digest:projects"] = dprojects.map((p) => ({
-    title: p.title || p.name || "", detail: p.summary || p.detail || p.description || "",
-    url: p.url || "",
-  }));
+  const editions = [mapEdition(digest.previousEdition), mapEdition(digest.edition)].filter(Boolean);
+  const current = editions[editions.length - 1] || mapEdition({});
+  out["digest:edition"] = { ...current, editions,
+    stories: current.stories, projects: current.projects };
+  out["digest:stories"] = current.stories;
+  out["digest:projects"] = current.projects;
   out["digest:archive"] = (Array.isArray(digest.archive) ? digest.archive : []).map((a) => {
-    if (typeof a === "string") return { label: a };
-    const sc = Array.isArray(a.stories) ? a.stories.length : a.stories;
-    const pc = Array.isArray(a.projects) ? a.projects.length : a.projects;
-    return { label: [a.date || "", sc != null ? `${sc} stories` : "",
-      pc != null ? `${pc} projects` : ""].filter(Boolean).join(" · ") };
+    if (typeof a === "string") return { label: a, date: a };
+    const sc = a.storyCount ?? (Array.isArray(a.stories) ? a.stories.length : a.stories);
+    const pc = a.projectCount ?? (Array.isArray(a.projects) ? a.projects.length : a.projects);
+    return { date: a.date || "", storyCount: sc ?? null, projectCount: pc ?? null,
+      overview: a.overview || "",
+      label: [a.date || "", sc != null ? `${sc} stories` : "",
+        pc != null ? `${pc} projects` : ""].filter(Boolean).join(" · ") };
   });
 
+  out["digest:edition"].archive = out["digest:archive"];
   const cw = d.crossword || {};
   out["crossword:today"] = {
-    grid: (Array.isArray(cw.grid) ? cw.grid : []).join(" / "),
-    across: (Array.isArray(cw.across) ? cw.across : []).join(" · "),
-    down: (Array.isArray(cw.down) ? cw.down : []).join(" · "),
+    date: cw.date || "",
+    grid: Array.isArray(cw.grid) ? cw.grid : [],
+    across: Array.isArray(cw.across) ? cw.across : [],
+    down: Array.isArray(cw.down) ? cw.down : [],
   };
 
   if (audience === "authed") {

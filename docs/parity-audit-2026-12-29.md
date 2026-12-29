@@ -34,3 +34,47 @@ seed, same renderer/theme; live proof curl + markers after deploy),
 remaining deltas are named above; none blocked on external access —
 crossword interactivity, digest archive navigation, and battery
 week-strip/day-cards are next-slice candidates, not parity claims.
+
+## parity rebuild after rollback (2026-12-29 ~02:23 cst, preview only)
+
+canonical rolled back to old dash first (caddy pre-grammar backup
+restored, `/` + `/view` 200 x-served-from prod, old title). grammar
+preview only; no prod flip without oz eyeball signoff.
+
+fixed in this pass, evidence: `bun test` 111 pass; audit-themes
+24 catalogue themes clicked desktop overflow 0, builder element
+overflow 0 at 1280/1080/390; audit-visual overflow 0 at 1280+390,
+entry dispatch inside, theme editor live preview.
+
+- section order: sober hero, battery, banner, pills row, search row,
+  needs-you, still-on-board, glance main; rail for-you/coming/shared/
+  pause; wide travel/projects/repos/digest/affect. banner after
+  streak+checkins via theme layout bannerAfterUnits.
+- banner copy original (needs attention + headlines + review button,
+  calm copy), fixed pills all/needs/in-progress/watching/waiting,
+  search placeholder original, close keeps query, empty state + reset.
+- builder clean separate surface: account/passkey top with exact
+  "enroll passkey on this device" + enrolled state, nav, preview
+  collapsed distinct, no content wall, responsive no overflow.
+- customize sheet restored (layout comfortable/compact, section
+  switches, preview/revert/apply/reset, muse-dash-prefs) + builder link.
+- crossword interactive (preview, play sheet, inputs, check/clear,
+  muse-dash-crossword storage, solution not printed).
+- digest edition navigation (older/newer, archive chips jump,
+  key detail/discussion links, notes, show-more).
+- battery week-strip, still-open, day cards (pems/process/problems/
+  context), latest readout, chart per-axis colours (css override
+  removed), dots/value labels/swatches, solo display-none + all.
+- grouped board variant (subgroups not cards), group collapse heads,
+  status/priority/dispatch pills, summary clamp, group note/tone split.
+- public readonly theme selector restored, no customize public.
+- entry sheet priority high/low only, dispatch state/job/time line,
+  dispatch polling 15s, projects clickable with dispatch.
+- provider pass-through: crossword arrays, digest editions/archive
+  counts, battery pems/process/problems/context/range/missed/legacy
+  score shapes, group note/tone, project taskId.
+
+known remaining: theme cookie persistence is domain-scoped
+(.casuconsulto.click) so localhost audit reload shows hub; verify on
+preview host. oz device passkey enrollment owed. preview external
+host 404 through vm egress proxy at rollback check — verify live.

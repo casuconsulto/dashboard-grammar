@@ -31,7 +31,7 @@ describe("parity doc construction", () => {
     expect(unitsOf(doc).map((u) => u.id)).toEqual([
       "streak-hero", "checkins", "needs-you", "still-on-board", "at-a-glance",
       "for-you", "coming-up", "shared", "travel", "projects", "repos",
-      "digest-edition", "digest-stories", "digest-projects", "digest-archive",
+      "digest",
     ]);
     // declared bindings cover the doc exactly — no undocumented source,
     // no documented source the doc does not use.
@@ -51,7 +51,7 @@ describe("parity doc construction", () => {
     expect(byId["checkins"]).toBe("oz:multi-axis-series");
     for (const id of ["needs-you", "still-on-board", "at-a-glance", "for-you",
       "coming-up", "shared", "travel", "projects", "repos",
-      "digest-edition", "digest-stories", "digest-projects", "digest-archive"])
+      "digest"])
       expect(globalRegistry[byId[id]]).toBeDefined();
     // generalized forms exist globally for any tenant; overlay cannot shadow them.
     expect(globalRegistry["counter-hero"]).toBeDefined();
@@ -76,11 +76,10 @@ describe("parity rendering on synthetic data", () => {
 
   test("shell chrome: banner counts + status pills, search, glyph+text everywhere", () => {
     expect(html).toContain("items");
-    expect(html).toContain("◆ 2 need attention");       // needs_you records, derived
+    expect(html).toContain("need attention");
     expect(html).toContain('data-status-pill="needs_you"');
-    expect(html).toContain("◆ needs you (2)");          // pill = glyph + label + count
-    expect(html).toContain("■ working (2)");
-    expect(html).toContain("▸ watching (1)");
+    expect(html).toContain("needs you (2)");
+    expect(html).toContain("all (");
     expect(html).toContain("data-search-input");
     expect(html).toContain("data-search-item");
   });
@@ -96,7 +95,7 @@ describe("parity rendering on synthetic data", () => {
       "example shared space", "example trip", "synthetic fallback plan",
       "example project alpha", "stalled: waiting on a synthetic input",
       "example-repo", "abc1234 synthetic commit",
-      "synthetic edition overview", "1. example story one",
+      "synthetic edition overview", "example story one",
       "example digest project", "2027-01-02 · 2 stories · 1 project",
     ]) expect(html).toContain(marker);
     // status + priority are glyph + text, never color alone.
@@ -168,8 +167,8 @@ describe("generalized units", () => {
       { title: "two", group: "alpha", status: "working" },
       { title: "three", group: "beta", status: "watching" },
     ], { limit: 1 });
-    expect(grouped).toContain("▸ alpha (2 items)");
-    expect(grouped).toContain("1 more in alpha");
+    expect(grouped).toContain("alpha"); expect(grouped).toContain("2 items");
+    expect(grouped).toContain("show 1 more");
     expect(grouped).toContain("▲ high priority");
     const work = renderComponent("work-list",
       [{ title: "proj", detail: "where", status: "waiting", stall: "on input", tag: "systems" }]);
@@ -231,7 +230,7 @@ describe("oz parity defects dec 29", () => {
     expect(html).toContain('stroke="#a4e8b0"');
     expect(html).not.toContain("no scores");
   });
-  test("recent rows are scored entries only, empty records excluded", () => {
+  test("day cards include unscored entries as no scores (original parity)", () => {
     const axes = [{ key: "a", label: "axis a", glyph: "◆", polarity: "neg" }];
     const html = renderComponent("multi-axis-series", [
       { date: "2027-01-01", values: { a: 5 } },
@@ -239,7 +238,7 @@ describe("oz parity defects dec 29", () => {
       { date: "2027-01-02", values: {} },
     ], { axes, max: 10, recent: 5 });
     expect(html).toContain("2027-01-01");
-    expect(html).not.toContain("no scores");
+    expect(html).toContain("no scores");
   });
   test("entry rows open detail only when taskId present (authed wiring)", () => {
     const authed = renderComponent("grouped-list", [
