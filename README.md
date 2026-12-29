@@ -4,13 +4,38 @@ one host, many tenants (instances). everyone logs in at the same path with
 username + passcode (plus a use-passkey button). manual provisioning only —
 there is no signup route. javascript/bun only, no dependencies.
 
-slice c (this readme's subject): `src/server.js`, `src/store.js`,
-`src/crypto.js`, `src/mcp.js`, `demo/seed.js`, `tests/server.test.js`.
-grammar core is slice a/b: `src/grammar.js`, `src/registry.js`,
-`src/render.js`, `templates/*.json` — imported, not duplicated. the server
-calls `validateGrammarDoc`, `instantiateTemplate`, `exportDoc`, `importDoc`,
-the pure unit ops (`addUnit`/`removeUnit`/`reorderUnit`/`setBinding`/
-`setSettings`), `componentDocs`, and `renderDashboard(doc, dataByBinding)`.
+v1 is built and the synthetic demo is deployed as a preview
+(second-person surface, preview opt-in):
+https://dashboard-grammar.preview.casuconsulto.click — demo tenant
+only, fresh passcode relayed out of band (never in this repo), public
+view off. canonical dashboard.casuconsulto.click is untouched; no
+flip. promotion to a canonical subdomain is oz's call.
+
+repo: https://github.com/casuconsulto/dashboard-grammar
+registry: `casu registry get dashboard-grammar` (record in
+`registry/record.json`, tone plain = preview, not canonical-live).
+deploy manifest: deploy-budget `registry.json` entry
+`dashboard-grammar`, preview_mode service-instance on ec2
+(`dashboard-grammar-preview` unit, 127.0.0.1:8155, caddy vhost),
+deployed only through the deploy-budget driver; success = driver
+token observed live at `/.deploy-token`.
+casu verb: `casu dashboard-grammar health|doctor|list-components|diagnostics`
+(list/diagnostics ride a wiring token from
+`~/.config/dashboard-grammar/wiring-token`, never printed).
+discord feed: enrolled in casu-gitlog `misc-repos.json` (#git-misc).
+static fallback: `static-fallback/index.html`, same renderer + demo
+data, stamped, not deployed; regenerate with
+`bun scripts/static-fallback.js`.
+390px audit: `bun scripts/audit-390.js` (headless chrome, login +
+demo dashboard/builder + oz parity dashboard/builder, overflow 0
+asserted programmatically, glyph+text spot-check).
+
+mcp estate note: the mcp endpoint is in-app and per-tenant
+(`POST /mcp`, token-bound to one instance) by design. it is not
+registered as a casu-mcp module: casu-mcp modules are oz-estate
+endpoints under oauth grants, and mounting tenant wiring/task tools
+there would blur the tenant-grant boundary the spec is built on.
+the casu verb above is the estate read surface instead.
 
 ## run the demo locally
 
@@ -120,7 +145,8 @@ class and `tools/call` enforces the same filter.
 - wiring: `list_components`, `list_templates`, `list_units`, `add_unit`,
   `remove_unit`, `reorder_unit`, `set_binding`, `set_settings`,
   `apply_template`, `save_template`, `export_dashboard`,
-  `import_dashboard`.
+  `import_dashboard`, `list_overlay`, `add_overlay_component`,
+  `remove_overlay_component`.
 - task: `task_create`, `task_list`, `task_update`, `task_filter`
   (ciphertext + metadata on encrypted instances).
 - either: `docs_search`, `docs_read` (reads
@@ -131,6 +157,23 @@ bindings are declarative source-name strings (`tasks:needs-you`,
 `counts:open`, `series:week`, `catalog:projects`, `record:focus`,
 `notes:digest`); the server resolves them against the instance's task rows,
 shaped to each component's declared data shape, for `renderDashboard`.
+
+## overlay components (per instance, persisted)
+
+a tenant may define overlay components in its own namespace
+(`<username>:<name>`), persisted on the instance in declarative form
+only: `{id, purpose, when, how, shadow, dataShape, settings,
+delegate}` where delegate names a global registry component whose
+render is reused. no tenant code, ever; an overlay id cannot shadow
+a global, cannot live in another tenant's namespace, and its
+dataShape must match its delegate. the server passes the instance
+overlay through render, validation, builder catalogue, templates,
+export/import (all-or-nothing), and mcp. wiring tokens add/remove
+overlay components (`add_overlay_component` /
+`remove_overlay_component`, rest `/api/overlay`); removal is refused
+while units use the component. the seeded oz tenant carries
+`oz:counter-hero` + `oz:multi-axis-series` and renders its parity
+doc server-side through the grammar.
 
 ## builder ui
 
@@ -226,12 +269,6 @@ honest gaps, not parity claims:
   bindings render synthetic data in tests and honest no-data /
   task-shaped approximations in the seeded server until producers
   land.
-- server overlay hook: `renderDashboard(doc, data, overlay)` and
-  validation accept the tenant overlay, but the server slice does
-  not yet persist a per-instance overlay or pass it to
-  render/validate/builder/mcp. until it does, the seeded oz doc
-  renders through the grammar in tests, and the server page falls
-  back to its listing render for that instance.
 - interactions with no v1 grammar form: item detail sheet,
   dispatch-to-agent, status filter behavior (pills are counts in
   shell chrome), collapse/show-more, digest edition navigation,
@@ -241,8 +278,10 @@ honest gaps, not parity claims:
   order, not actual timestamp, and does not break lines on long
   time gaps; latest chips, averages/highest, and recent entries
   carry the numbers.
-- nothing is deployed and the canonical dashboard is untouched;
-  flipping tenant zero onto this doc is oz's call.
+- the preview demo is deployed (above); the canonical dashboard
+  is untouched and flipping tenant zero onto this doc is oz's call.
+  the public preview carries the synthetic demo tenant only — no oz
+  tenant, no real data.
 
 tests: `bun test tests/parity.test.js` — doc construction via
 builder ops, overlay required + shadow refusal, binding coverage,
@@ -276,5 +315,11 @@ template, seed provisioning.
   real-device enrollment check on oz's phone is still owed (see auth
   section), and a passkey session does not unlock encrypted content
   until prf unwrapping exists.
-- nothing here is deployed; canonical flip, dns, and real provisioning are
-  separate deliberate acts.
+- preview demo deployed 2026-12-28 via the deploy-budget driver
+  (service-instance preview, synthetic demo tenant only). canonical
+  flip/promotion and real tenant provisioning remain separate
+  deliberate acts, oz's call. live data producers for the parity
+  bindings are declarations (`PARITY_BINDINGS`), not wired feeds.
+  oz's phone passkey enrollment is still owed, and a passkey session
+  stays `keyLocked` on encrypted instances until prf unwrapping
+  exists.

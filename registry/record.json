@@ -1,0 +1,21 @@
+{
+  "id": "dashboard-grammar",
+  "title": "dashboard grammar",
+  "categories": ["systems", "service"],
+  "status": "preview — synthetic demo live, canonical promotion is oz's call",
+  "tone": "plain",
+  "summary": "a dashboard is a document: units wired declaratively to data, one renderer, a builder, an api, and an mcp surface onto the same grammar doc. each tenant gets their own instance, login, and split-field encrypted task store the host cannot decrypt.",
+  "details": [
+    "tenant overlay components are declarative and namespaced, never code and never shadowing a global unit. agents act under task or wiring tokens the tenant grants, scoped, expiring, revocable, and audited.",
+    "v1 preview runs a synthetic demo tenant only. oz's own dashboard sections reach parity as grammar units in tests and the local seed; flipping the canonical dashboard onto the grammar is a separate call, not done here."
+  ],
+  "tags": ["dashboard", "grammar", "mcp", "multi-tenant", "passkey", "preview"],
+  "link": {
+    "label": "open the synthetic demo",
+    "url": "https://dashboard-grammar.preview.casuconsulto.click"
+  },
+  "repo": {
+    "label": "source on GitHub",
+    "url": "https://github.com/casuconsulto/dashboard-grammar"
+  }
+}

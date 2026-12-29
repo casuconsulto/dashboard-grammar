@@ -1,12 +1,12 @@
 # dashboard grammar — relay spine for Patch
 
 draft spine, not a sent message. parent chat relays and reports
-what was sent.
+what was sent. demo credential travels only in the parent relay
+package, never in this file, the spec, or the repo.
 
-demo: synthetic demo tenant, run locally from the package for now
-(`bun demo/seed.js ./data/store.json && STORE_PATH=./data/store.json bun src/server.js`,
-then demo / demo-passcode-1234) — no public demo url yet; coordinator
-to fill if/when one is deployed.
+demo: https://dashboard-grammar.preview.casuconsulto.click
+synthetic demo tenant only (username `demo`; passcode in the relay
+package). public view off. canonical dashboard untouched.
 
 ## the spine
 
@@ -34,22 +34,37 @@ to fill if/when one is deployed.
   promise.
 - agents act under two token classes Joe grants: task (read/
   write tasks) and wiring (change layout/wiring). scoped,
-  revocable, every use in an audit log Joe can
-  read. no silent agent action.
+  expiring, revocable, every use in an audit log Joe can
+  read. no silent agent action. tacitus maintaining the demo
+  over mcp under a wiring token is already proven end to end:
+  add/reorder/remove a unit, export/import roundtrip,
+  diagnostics, doc restored.
 - templates copy in and then diverge; no taxonomy imposed —
-  Joe's sections are Joe's names. export/import is plain json
-  and fails loud on anything unknown.
+  Joe's sections are Joe's names. tenant overlay components
+  are declarative, namespaced, never code. export/import is
+  plain json (doc plus overlay) and fails loud on anything
+  unknown.
 - support knowledge is shared equally (runbooks, error
-  catalog, diagnostics over mcp); authority is not — only
-  Joe's grants authorize action on Joe's instance. tacitus can
-  help Patch get Joe's dashboard operating how Joe wants when
-  oz is not around, bounded and audited.
+  catalog, diagnostics over mcp, from the shared support
+  store); authority is not — only Joe's grants authorize
+  action on Joe's instance. tacitus can help Patch get Joe's
+  dashboard operating how Joe wants when oz is not around,
+  bounded and audited. support latitude, the shared support
+  store, mcp maintenance, and the split-field encryption
+  mechanism are all named in the spec, not implied.
 - no sla, honestly: one person and their agent run this, it
   will sometimes be down. exit is real: export everything,
   delete the instance, confirmed in writing.
+- honest gaps: live data producers for oz's parity sections
+  are binding declarations, not wired feeds yet; oz's phone
+  passkey enrollment is still owed; a passkey session does
+  not unlock encrypted content until prf unwrapping exists
+  (`keyLocked`); canonical flip/promotion is oz's call and
+  has not happened.
 
 full spec: `~/workspace/specs/dashboard-grammar.md` — written
 so Patch can summarize it for Joe without oz in the loop.
+repo: https://github.com/casuconsulto/dashboard-grammar
 
 ## the ask
 

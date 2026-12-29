@@ -5,8 +5,14 @@ provenance twin: kb/provenance/dashboard-grammar-support.md.
 the shared support store for dashboard grammar tenants and their
 agents. curated and tenant-facing: runbooks, error catalog, and
 diagnostics guidance that any tenant's agent may read on equal
-terms, exposed over mcp as `support_search` and
-`support_diagnostics`. spec: `~/workspace/specs/dashboard-grammar.md`.
+terms, exposed over mcp as `docs_search` / `docs_read` and
+`diagnostics` (own instance only), plus `support_propose` for
+curation proposals. spec: `~/workspace/specs/dashboard-grammar.md`.
+demo: https://dashboard-grammar.preview.casuconsulto.click
+(synthetic tenant only; credential relayed out of band, never in
+this store). repo casuconsulto/dashboard-grammar; a copy of this
+store ships in the repo at `docs/support.md` so the deployed
+service can serve it — keep the two in sync.
 
 knowledge here is equal; authority is not. reading this store
 grants no one authority over any tenant's instance. authority
@@ -23,7 +29,7 @@ it does not belong here.
   host cannot decrypt tenant content, by design.
 - diagnose from metadata and structure: grammar version, unit
   ids, validation errors, token scopes, audit log. that is what
-  `support_diagnostics` returns, and it is enough for almost
+  `diagnostics` returns, and it is enough for almost
   everything below.
 - a refused action is information, not an obstacle to route
   around. cross-tenant refusals, token scope refusals, and
@@ -39,8 +45,9 @@ it does not belong here.
 1. confirm the instance subdomain and username — each tenant has
    their own instance; another tenant's login page will never
    accept their credentials, and that refusal is correct.
-2. passkey enrolled? try passkey sign-in; it also unwraps the
-   content key.
+2. passkey enrolled? try passkey sign-in. note: a passkey session
+   does not unlock encrypted content yet (no prf unwrapping;
+   `keyLocked: true`) — passcode login decrypts.
 3. passcode forgotten and no passkey: authentication can be
    reset by the host after identity is established out of band,
    but encrypted content cannot be recovered — the host holds no
@@ -51,7 +58,7 @@ it does not belong here.
 
 ### dashboard renders blank or a unit is missing
 
-1. run `support_diagnostics`: grammar version, unit list, last
+1. run `diagnostics`: grammar version, unit list, last
    validation errors.
 2. unknown component or shape id: the doc references a unit the
    renderer does not know (often an overlay unit from another
@@ -185,7 +192,7 @@ or path; an error that does not is a bug, report it as one.
 
 ## diagnostics
 
-`support_diagnostics` returns, for the caller's own instance
+`diagnostics` returns, for the caller's own instance
 only: grammar version, unit ids in order, overlay unit ids,
 wiring source kinds, last validation errors, token grants and
 scopes (not token values), last feed fetch results, and recent
