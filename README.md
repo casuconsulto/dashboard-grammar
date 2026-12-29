@@ -4,21 +4,29 @@ one host, many tenants (instances). everyone logs in at the same path with
 username + passcode (plus a use-passkey button). manual provisioning only —
 there is no signup route. javascript/bun only, no dependencies.
 
-v1 is built and the synthetic demo is deployed as a preview
-(second-person surface, preview opt-in):
-https://dashboard-grammar.preview.casuconsulto.click — demo tenant
-only, fresh passcode relayed out of band (never in this repo), public
-view off. canonical dashboard.casuconsulto.click is untouched; no
-flip. promotion to a canonical subdomain is oz's call.
+canonical since 2026-12-29 (oz: "i said promote to prod"):
+https://dashboard.casuconsulto.click is the grammar app surface
+(`dashboard-grammar` unit, 127.0.0.1:8156 on ec2, rp =
+dashboard.casuconsulto.click). oz tenant only — unencrypted, public
+view on at `/view/oz`, parity doc + overlay, live provider data.
+caddy path-split: `/api/dashboard/*` + `/assets/*` + exact `/view`
+still go to host-router :8145 (existing dashboard api + old public
+shell contract); everything else goes to the grammar. the synthetic
+demo preview stays at
+https://dashboard-grammar.preview.casuconsulto.click (`:8155`, demo
+tenant only, public view off). Joe is not provisioned.
 
 repo: https://github.com/casuconsulto/dashboard-grammar
 registry: `casu registry get dashboard-grammar` (record in
-`registry/record.json`, tone plain = preview, not canonical-live).
+`registry/record.json`, tone canonical).
 deploy manifest: deploy-budget `registry.json` entry
-`dashboard-grammar`, preview_mode service-instance on ec2
-(`dashboard-grammar-preview` unit, 127.0.0.1:8155, caddy vhost),
-deployed only through the deploy-budget driver; success = driver
-token observed live at `/.deploy-token`.
+`dashboard-grammar`, channels [preview, service] on ec2
+(preview `dashboard-grammar-preview` :8155; canonical
+`dashboard-grammar` :8156, store
+`/home/ubuntu/dashboard-grammar/data/store.json`, env file
+`/home/ubuntu/dashboard-grammar/.env` mode 600 assembled by the
+driver), deployed only through the deploy-budget driver; success =
+driver token observed live at `/.deploy-token`.
 casu verb: `casu dashboard-grammar health|doctor|list-components|diagnostics`
 (list/diagnostics ride a wiring token from
 `~/.config/dashboard-grammar/wiring-token`, never printed).
@@ -27,8 +35,9 @@ static fallback: `static-fallback/index.html`, same renderer + demo
 data, stamped, not deployed; regenerate with
 `bun scripts/static-fallback.js`.
 390px audit: `bun scripts/audit-390.js` (headless chrome, login +
-demo dashboard/builder + oz parity dashboard/builder, overflow 0
-asserted programmatically, glyph+text spot-check).
+demo dashboard + builder + oz parity dashboard + builder +
+`/view/oz`, overflow 0 asserted programmatically, glyph+text
+spot-check).
 
 mcp estate note: the mcp endpoint is in-app and per-tenant
 (`POST /mcp`, token-bound to one instance) by design. it is not
@@ -177,8 +186,10 @@ doc server-side through the grammar.
 
 ## builder ui
 
-`GET /` is the login page when logged out and the dashboard + builder when
-logged in: catalogue add, unit binding/settings edit, reorder up/down,
+`GET /` is the login page when logged out and the clean dashboard
+(units + dispatch forms) when logged in. `GET /builder` is the
+session-gated builder: catalogue add, unit binding/settings edit,
+reorder up/down,
 remove, template apply/save, export/import, public-view toggle, task
 add/list/mark-done, token mint/revoke, audit view. mobile-first (390px),
 status/priority/encryption shown as glyph + text, never color alone,
@@ -263,31 +274,87 @@ taxonomy-free version of the same section shapes ships as
 
 honest gaps, not parity claims:
 
-- live data wiring: `PARITY_BINDINGS` documents each source, but
-  no producer in this repo reads the real sources yet. the server
-  producer resolves bindings against task rows only, so parity
-  bindings render synthetic data in tests and honest no-data /
-  task-shaped approximations in the seeded server until producers
-  land.
-- interactions with no v1 grammar form: item detail sheet,
-  dispatch-to-agent, status filter behavior (pills are counts in
-  shell chrome), collapse/show-more, digest edition navigation,
-  chart chip solo/marker toggle, and the crossword pause section.
-  search attributes are present for host filtering.
+- live data wiring is built (providers, below): parity bindings
+  resolve through the dashboard-feed providers against the existing
+  dashboard api producer-feed. synthetic data remains in tests/demo.
+- interactions with no v1 grammar form: item detail sheet, status
+  filter behavior (pills are counts in shell chrome),
+  collapse/show-more, digest edition navigation, chart chip
+  solo/marker toggle. dispatch-to-agent is built (authed group
+  items carry task id + instruction form, session-gated proxy,
+  status poll, audited; no check-off — canonical has none). search
+  filters rows client-side from data-search attributes. crossword
+  and affect (authed-only) are units on the canonical doc.
 - chart fidelity: the multi-axis chart spaces check-ins by entry
   order, not actual timestamp, and does not break lines on long
   time gaps; latest chips, averages/highest, and recent entries
   carry the numbers.
-- the preview demo is deployed (above); the canonical dashboard
-  is untouched and flipping tenant zero onto this doc is oz's call.
-  the public preview carries the synthetic demo tenant only — no oz
-  tenant, no real data.
+- canonical flip done 2026-12-29 (above). the public preview
+  carries the synthetic demo tenant only — no oz tenant, no real
+  data; `/view/demo` and `/view/joe` 404 on canonical.
 
 tests: `bun test tests/parity.test.js` — doc construction via
 builder ops, overlay required + shadow refusal, binding coverage,
 every section rendering synthetic content, shell pills, gap-not-
 zero, no private taxonomy in the parity surface, sections
 template, seed provisioning.
+
+## providers (minimal, built 2026-12-29)
+
+`src/providers.js`: content types are versioned schemas (the 15
+parity bindings + `affect:readout` authed-only + `crossword:today`);
+providers declare `{id, produces, paramsSchema, authClass, scope
+public|authed|tenant-private, ttlMs, failure
+stale-marked|empty-words|fail-loud, provenance}`. per-tenant
+instance state lives in the store: `{state
+unconfigured→needs-credentials→ready→degraded|revoked,
+credentialRef {kind, ref} only, config (non-secret), consentScope,
+health, cacheWatermark}` — never usernames/passwords/raw secrets in
+doc, registry, or state. built providers: `local-tasks`
+(tenant-private), `dashboard-feed-public`, `dashboard-feed-authed`
+(server-env bearer refs to the existing dashboard api
+`GET /api/dashboard/producer-feed?scope=public|authed`).
+binding validation (add_unit/set_binding/import) fails loud naming
+provider + state when not ready; degraded renders stale-marked.
+resolution is async at the dataByBinding seam with per-binding ttl
+cache + last-good stale-marked words, never silent empty. public
+view resolves public-scope providers only — the authed provider is
+not fetched at all — and emitted records are allowlist-mapped +
+scrubbed (`_`-prefixed, `dispatch_*`, `request`,
+token/passcode/secret/hash dropped). builder lists providers +
+state; setup is session-only credential-ref ingestion
+(server-env ready when the env ref is present; oauth/vault/passkey
+ceremonies are honest stubs recorded as needs-credentials). the
+general provider registry (more sources, ceremonies) is the next
+slice.
+
+## canonical auth (no lockout)
+
+oz's existing dashboard passcode logs in here through the auth
+bridge: when the local verifier fails, the server verifies against
+the existing api `POST /api/dashboard/auth` via loopback host-router
+(same rate limit). a local bootstrap verifier also exists
+(generated, held out of band). builder account section:
+change-passcode (sets the local verifier) + auth-bridge toggle —
+change the passcode, then the bridge can be turned off. passkey
+enrollment from the builder binds to the canonical rp. behind
+caddy, forwarded proto/host drive Secure cookies and https og urls.
+
+## rollback (canonical flip)
+
+flip backup: `/etc/caddy/Caddyfile.bak-2026-12-29-0705-pre-grammar-flip`
+on ec2. rollback is exactly:
+
+```sh
+ssh -i ~/.ssh/bouncer-aws.pem ubuntu@54.204.96.124
+sudo cp -a /etc/caddy/Caddyfile.bak-2026-12-29-0705-pre-grammar-flip /etc/caddy/Caddyfile
+sudo caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+sudo systemctl reload caddy
+curl -sI https://dashboard.casuconsulto.click/ | grep -i x-served-from  # expect: prod
+```
+
+no hsts was added anywhere (rollback asymmetry avoided). the
+grammar unit/store stay in place, unreachable, for re-flip.
 
 ## honest limits
 
@@ -307,19 +374,20 @@ template, seed provisioning.
   agent private key means losing the content.
 - sessions and login-failure counters are in-memory: a server restart logs
   everyone out (arguably a feature) and resets rate limiting. the store is
-  a single json file written whole on each mutation — fine for v1 scale,
-  not a database; concurrent writers will clobber.
+  a single json file, written atomically (tmp + fsync + rename + dir
+  fsync, mode 600) with throttled backup rotation beside it
+  (`data/backups/store.json.<stamp>.bak`, keep 5). restore: stop the
+  unit, copy a backup over `data/store.json`, start the unit.
+  concurrent writers will still clobber — fine for v1 scale.
 - token values are bearer credentials: anyone holding one acts as that
   class on that instance until revoked or expired.
 - passkey login works against the synthetic authenticator in tests; the
   real-device enrollment check on oz's phone is still owed (see auth
   section), and a passkey session does not unlock encrypted content
   until prf unwrapping exists.
-- preview demo deployed 2026-12-28 via the deploy-budget driver
-  (service-instance preview, synthetic demo tenant only). canonical
-  flip/promotion and real tenant provisioning remain separate
-  deliberate acts, oz's call. live data producers for the parity
-  bindings are declarations (`PARITY_BINDINGS`), not wired feeds.
-  oz's phone passkey enrollment is still owed, and a passkey session
+- canonical deployed 2026-12-29 via the deploy-budget driver
+  (service channel, token observed live post-flip); preview demo
+  remains synthetic-only. oz's phone passkey enrollment on the
+  canonical rp is still owed (device check), and a passkey session
   stays `keyLocked` on encrypted instances until prf unwrapping
-  exists.
+  exists. general provider ceremonies (oauth/vault) are stubs.
