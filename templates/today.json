@@ -1,0 +1,78 @@
+{
+  "name": "today",
+  "panes": [
+    {
+      "id": "needs-you",
+      "label": "needs you",
+      "units": [
+        {
+          "binding": "tasks:needs-you",
+          "component": "task-list",
+          "id": "needs-you-list",
+          "settings": {
+            "emptyText": "nothing needs you",
+            "limit": 20
+          },
+          "shape": "list-of-records",
+          "title": "needs you"
+        },
+        {
+          "binding": "counts:open",
+          "component": "count-card",
+          "id": "open-count",
+          "settings": {
+            "label": "open tasks"
+          },
+          "shape": "count",
+          "title": "open"
+        }
+      ]
+    },
+    {
+      "id": "today",
+      "label": "today",
+      "units": [
+        {
+          "binding": "tasks:today",
+          "component": "task-list",
+          "id": "today-list",
+          "settings": {
+            "limit": 30
+          },
+          "shape": "list-of-records",
+          "title": "today"
+        },
+        {
+          "binding": "series:week",
+          "component": "series-chart",
+          "id": "week-series",
+          "shape": "series",
+          "title": "this week"
+        }
+      ]
+    },
+    {
+      "id": "digest",
+      "label": "digest",
+      "units": [
+        {
+          "binding": "notes:digest",
+          "component": "digest-list",
+          "id": "digest-list",
+          "settings": {
+            "groupBySource": true,
+            "limit": 30
+          },
+          "shape": "list-of-records",
+          "title": "digest"
+        }
+      ]
+    }
+  ],
+  "shell": {
+    "banner": true,
+    "search": true
+  },
+  "title": "today",
+  "version": 1
+}

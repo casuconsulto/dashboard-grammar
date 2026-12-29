@@ -1,0 +1,16 @@
+{
+  "name": "blank",
+  "panes": [
+    {
+      "id": "main",
+      "label": "main",
+      "units": []
+    }
+  ],
+  "shell": {
+    "banner": true,
+    "search": true
+  },
+  "title": "blank",
+  "version": 1
+}

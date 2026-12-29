@@ -1,0 +1,1431 @@
+// dashboard grammar v1, slice c: server, tenancy, tokens/audit, builder ui.
+// javascript/bun only, no dependencies.
+//
+// ratified shape:
+// - one host, everyone logs in at the same path with username + passcode,
+//   plus a use-passkey button. manual provisioning only, no signup route.
+// - a session is bound to exactly one instance; naming another instance in
+//   any request is refused (403), for sessions and tokens alike.
+// - public /view/<instanceId> is per-instance opt-in, default off, and never
+//   decrypts: metadata and counts only.
+// - split-field encryption: task title/body/notes are aes-gcm ciphertext in
+//   the store; status/priority/due/group/timestamps are plaintext metadata.
+//   the unwrapped instance key exists only in server memory for the life of
+//   a logged-in session (see README for honest limits).
+// - two token classes (task / wiring), minted and revoked by the tenant from
+//   a session, shown once, hash-only at rest, every mutation audited.
+// - wiring is declarative only: units, bindings, settings, templates.
+//
+// grammar core (slice a/b, built in parallel) is imported, not duplicated:
+//   src/grammar.js  validateGrammarDoc, instantiateTemplate, exportDoc,
+//                   importDoc, unit ops (addUnit/removeUnit/...), mergeOverlay
+//   src/registry.js component/template catalogue
+//   src/render.js   renderDashboard
+// if the core is absent the server still runs auth/tasks/tokens/mcp and does
+// minimal structural unit edits on doc.units; catalogue/render degrade to
+// empty/listing. adapter probing tolerates signature drift; see loadGrammar.
+//
+// owed device step (code comment + README only, not ui wording): passkey
+// enrollment ceremony + verification need oz's phone to enroll and test.
+// /api/passkey/options returns a real webauthn options shape; enroll/verify
+// return an honest 501 until that device step happens.
+
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { Store, provisionInstance, audit } from "./store.js";
+import {
+  verifyPasscode,
+  unwrapInstanceKeyWithPasscode,
+  encryptContent,
+  decryptContent,
+  sha256Hex,
+  randomToken,
+  randomId,
+  randomBytes,
+  b64encode,
+} from "./crypto.js";
+import { handleMcp } from "./mcp.js";
+
+const SESSION_COOKIE = "dg_session";
+const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const DEFAULT_DOCS_PATH = new URL("../../casu/kb/dashboard-grammar-support.md", import.meta.url).pathname;
+
+const BUILTIN_DOCS = `# dashboard grammar support (built-in minimal)
+
+## tokens
+two token classes, scoped to one instance: task tokens read/write tasks,
+wiring tokens change dashboard wiring declaratively. mint and revoke tokens
+from a logged-in session; a token value is shown once and stored hash-only.
+
+## encryption
+on encrypted instances, task title/body/notes are aes-gcm ciphertext in the
+store; status, priority, due, group and timestamps are plaintext metadata.
+task tokens receive ciphertext + metadata and must encrypt new content
+client-side (contentCipher) using the agent copy of the instance key.
+
+## wiring
+units come from the component catalogue. bindings and settings are
+declarative data only. templates can be applied, saved, exported, imported.
+
+## public view
+/view/<instanceId> is off unless the tenant opts in. it never decrypts.
+`;
+
+// ---------- grammar core adapter ----------
+
+async function tryImport(path) {
+  try {
+    return await import(path);
+  } catch {
+    return null;
+  }
+}
+
+export async function loadGrammar(injected = null) {
+  if (injected) return injected;
+  const [grammar, registry, render] = await Promise.all([
+    tryImport("./grammar.js"),
+    tryImport("./registry.js"),
+    tryImport("./render.js"),
+  ]);
+  return {
+    present: Boolean(grammar || registry || render),
+    grammar: grammar || {},
+    registry: registry || {},
+    render: render || {},
+  };
+}
+
+
+// real core contract (slice b): doc = {version:1, name, title, shell?,
+// panes:[{id,label,units:[{id,component,binding:"tasks:group",title?,settings?}]}]}
+// unit ops are pure: addUnit(doc,paneId,unit), removeUnit(doc,unitId),
+// reorderUnit(doc,unitId,toIndex), setBinding(doc,unitId,bindingString),
+// setSettings(doc,unitId,patch). validateGrammarDoc(doc, registryMap) throws.
+
+export function defaultDoc() {
+  return {
+    version: 1,
+    name: "dashboard",
+    title: "dashboard",
+    shell: { banner: true, search: true },
+    panes: [{ id: "main", label: "main", units: [] }],
+  };
+}
+
+function registryMap(core) {
+  return core.registry.globalRegistry || core.registry.registry || core.registry.COMPONENTS || null;
+}
+
+function catalogueOf(core) {
+  let components = [];
+  if (typeof core.registry.componentDocs === "function") {
+    components = core.registry.componentDocs();
+  } else {
+    const map = registryMap(core) || {};
+    components = Object.entries(map).map(([id, entry]) => {
+      const { render, ...docs } = entry || {};
+      return { id, ...docs };
+    });
+  }
+  // templates ship as json docs beside src/ (slice b deliverable).
+  const templates = [];
+  try {
+    // readdirSync imported at top
+    const dir = new URL("../templates/", import.meta.url).pathname;
+    for (const file of readdirSync(dir).filter((f) => f.endsWith(".json")).sort()) {
+      const doc = JSON.parse(readFileSync(dir + file, "utf8"));
+      templates.push({ id: doc.name || file.replace(/\.json$/, ""), name: doc.title || doc.name, doc });
+    }
+  } catch { /* no templates dir yet */ }
+  return { components, templates };
+}
+
+function unitsOf(doc) {
+  if (!doc || !Array.isArray(doc.panes)) return [];
+  return doc.panes.flatMap((pane) => (pane.units || []).map((u) => ({ ...u, paneId: pane.id })));
+}
+
+function validateDoc(core, doc) {
+  const fn = core.grammar.validateGrammarDoc;
+  if (typeof fn !== "function") return { ok: true, errors: [] };
+  try {
+    fn(structuredClone(doc), registryMap(core) || undefined);
+    return { ok: true, errors: [] };
+  } catch (err) {
+    return { ok: false, errors: [String(err?.message || err)] };
+  }
+}
+
+function slugId(prefix) {
+  return prefix + "-" + [...randomBytes(4)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// bindings are declarative source-name strings. accept a string, or an
+// object {source, group} / {group} from friendlier callers, normalize here.
+function normalizeBinding(binding, componentId, core) {
+  if (typeof binding === "string" && binding) return binding;
+  if (binding && typeof binding === "object") {
+    const source = binding.source || "tasks";
+    return binding.group ? source + ":" + binding.group : source + ":all";
+  }
+  const shape = registryMap(core)?.[componentId]?.dataShape;
+  if (shape === "count") return "counts:open";
+  if (shape === "series") return "series:week";
+  if (shape === "record") return "record:focus";
+  return "tasks:all";
+}
+
+function makeUnit(core, componentId, extra = {}) {
+  const settings = { ...(extra.settings || {}) };
+  const title = extra.title || settings.title || componentId.replaceAll("-", " ");
+  delete settings.title; // title is a unit field, not a setting, in the grammar
+  const unit = {
+    id: extra.id || slugId("unit"),
+    component: componentId,
+    binding: normalizeBinding(extra.binding, componentId, core),
+    title,
+  };
+  if (Object.keys(settings).length) unit.settings = settings;
+  return unit;
+}
+
+// ---------- small helpers ----------
+
+function escapeHtml(text) {
+  return String(text ?? "")
+    .replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;").replaceAll("'", "&#39;");
+}
+
+function json(body, status = 200, headers = {}) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8", ...headers },
+  });
+}
+
+function html(body, status = 200, headers = {}) {
+  return new Response(body, {
+    status,
+    headers: { "content-type": "text/html; charset=utf-8", ...headers },
+  });
+}
+
+async function readBody(req) {
+  const type = req.headers.get("content-type") || "";
+  const text = await req.text();
+  if (!text) return {};
+  if (type.includes("application/json")) {
+    try { return JSON.parse(text); } catch { return {}; }
+  }
+  if (type.includes("application/x-www-form-urlencoded")) {
+    return Object.fromEntries(new URLSearchParams(text));
+  }
+  try { return JSON.parse(text); } catch { return { text }; }
+}
+
+function cookieValue(req, name) {
+  const header = req.headers.get("cookie") || "";
+  for (const part of header.split(";")) {
+    const [k, ...rest] = part.trim().split("=");
+    if (k === name) return decodeURIComponent(rest.join("="));
+  }
+  return null;
+}
+
+const STATUS_MARK = { open: "○ open", doing: "◐ doing", done: "● done", blocked: "■ blocked" };
+const PRIORITY_MARK = { high: "▲ high", normal: "● normal", low: "▽ low" };
+
+// ---------- app ----------
+
+export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_PATH, grammar = null } = {}) {
+  const core = await loadGrammar(grammar);
+  const sessions = new Map(); // id -> {instanceId, instanceKeyRaw, expiresAt}
+  const loginFails = new Map(); // username -> {count, until}
+
+  function readDocs() {
+    if (docsPath && existsSync(docsPath)) {
+      return { source: docsPath, text: readFileSync(docsPath, "utf8") };
+    }
+    return { source: "built-in", text: BUILTIN_DOCS };
+  }
+
+  async function resolveActor(req) {
+    const auth = req.headers.get("authorization") || "";
+    if (auth.toLowerCase().startsWith("bearer ")) {
+      const hash = await sha256Hex(auth.slice(7).trim());
+      const found = store.findTokenByHash(hash);
+      if (!found) return null;
+      return { kind: "token", instance: found.instance, token: found.token, tokenClass: found.token.class };
+    }
+    const sessionId = cookieValue(req, SESSION_COOKIE);
+    if (sessionId) {
+      const session = sessions.get(sessionId);
+      if (session && session.expiresAt > Date.now()) {
+        const instance = store.getInstance(session.instanceId);
+        if (instance) return { kind: "session", instance, session, sessionId };
+      }
+      sessions.delete(sessionId);
+    }
+    return null;
+  }
+
+  // session can do everything; a token only its class. naming a different
+  // instance than the actor's bound instance is always refused.
+  function guard(actor, { classes = null, namedInstanceId = null } = {}) {
+    if (!actor) return json({ error: "login required" }, 401);
+    if (namedInstanceId && namedInstanceId !== actor.instance.id) {
+      return json({ error: "cross-tenant access refused" }, 403);
+    }
+    if (actor.kind === "token" && classes && !classes.includes(actor.tokenClass)) {
+      return json({ error: `this route requires a ${classes.join(" or ")} token` }, 403);
+    }
+    if (actor.kind === "token" && classes === null) {
+      return json({ error: "session required" }, 403);
+    }
+    return null;
+  }
+
+  function actorName(actor) {
+    return actor.kind === "session" ? "session" : `token:${actor.tokenClass}`;
+  }
+
+  function record(actor, action, detail = {}) {
+    audit(actor.instance, actorName(actor), action, detail);
+    store.save();
+  }
+
+  // ----- tasks -----
+
+  async function presentTask(instance, row, { decryptKey = null, includeCipher = true } = {}) {
+    const base = {
+      id: row.id,
+      status: row.status,
+      priority: row.priority,
+      due: row.due,
+      group: row.group,
+      createdAt: row.createdAt,
+      updatedAt: row.updatedAt,
+      encrypted: instance.encrypted,
+    };
+    if (!instance.encrypted) return { ...base, content: row.content || { title: "", body: "", notes: "" } };
+    if (decryptKey && row.contentCipher) {
+      try {
+        return { ...base, content: await decryptContent(decryptKey, row.contentCipher) };
+      } catch {
+        return { ...base, content: null, decryptError: "could not decrypt with session key" };
+      }
+    }
+    return includeCipher ? { ...base, contentCipher: row.contentCipher } : base;
+  }
+
+  function metadataOf(input, existing = {}) {
+    return {
+      status: input.status ?? existing.status ?? "open",
+      priority: input.priority ?? existing.priority ?? "normal",
+      due: input.due ?? existing.due ?? null,
+      group: input.group ?? existing.group ?? null,
+    };
+  }
+
+  // plaintext content is accepted only where a key is legitimately present:
+  // an unencrypted instance, or a session holding the unwrapped key in memory.
+  // token callers on encrypted instances send contentCipher instead.
+  async function contentForWrite(actor, input) {
+    const instance = actor.instance;
+    if (input.contentCipher) {
+      if (!instance.encrypted) throw new Error("contentCipher sent to an unencrypted instance");
+      const { alg, iv, ct } = input.contentCipher;
+      if (!iv || !ct) throw new Error("contentCipher needs iv and ct");
+      return { contentCipher: { alg: alg || "aes-gcm-256", iv, ct } };
+    }
+    const content = {
+      title: input.title ?? input.content?.title ?? "",
+      body: input.body ?? input.content?.body ?? "",
+      notes: input.notes ?? input.content?.notes ?? "",
+    };
+    if (!instance.encrypted) return { content };
+    const key = actor.kind === "session" ? actor.session.instanceKeyRaw : null;
+    if (!key) {
+      throw new Error("encrypted instance: send contentCipher (encrypt client-side with the agent key copy); plaintext content is not accepted from tokens");
+    }
+    return { contentCipher: await encryptContent(key, content) };
+  }
+
+  async function createTask(actor, input) {
+    const instance = actor.instance;
+    const row = {
+      id: randomId("task_"),
+      ...metadataOf(input),
+      ...(await contentForWrite(actor, input)),
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+    instance.tasks.push(row);
+    record(actor, "task.create", { taskId: row.id, status: row.status, group: row.group });
+    const key = actor.kind === "session" ? actor.session.instanceKeyRaw : null;
+    return presentTask(instance, row, { decryptKey: key });
+  }
+
+  function filterTasks(instance, filter = {}) {
+    return instance.tasks.filter((row) => {
+      if (filter.status && row.status !== filter.status) return false;
+      if (filter.priority && row.priority !== filter.priority) return false;
+      if (filter.group && row.group !== filter.group) return false;
+      if (filter.dueBefore && (!row.due || row.due > filter.dueBefore)) return false;
+      if (filter.dueAfter && (!row.due || row.due < filter.dueAfter)) return false;
+      return true;
+    });
+  }
+
+  async function listTasks(actor, filter = {}) {
+    const key = actor.kind === "session" ? actor.session.instanceKeyRaw : null;
+    return Promise.all(filterTasks(actor.instance, filter).map((row) =>
+      presentTask(actor.instance, row, { decryptKey: key })));
+  }
+
+  async function updateTask(actor, id, input) {
+    const instance = actor.instance;
+    const row = instance.tasks.find((t) => t.id === id);
+    if (!row) throw new Error(`no such task: ${id}`);
+    Object.assign(row, metadataOf(input, row));
+    const touchesContent = ["title", "body", "notes", "content", "contentCipher"].some((k) => k in input);
+    if (touchesContent) {
+      // partial plaintext edits merge with current content when we can read it.
+      if (!input.contentCipher && actor.kind === "session" && instance.encrypted && row.contentCipher) {
+        const current = await decryptContent(actor.session.instanceKeyRaw, row.contentCipher);
+        input = { ...current, ...input };
+      } else if (!input.contentCipher && !instance.encrypted) {
+        input = { ...(row.content || {}), ...input };
+      }
+      const written = await contentForWrite(actor, input);
+      delete row.content;
+      delete row.contentCipher;
+      Object.assign(row, written);
+    }
+    row.updatedAt = new Date().toISOString();
+    record(actor, "task.update", { taskId: row.id, status: row.status });
+    const key = actor.kind === "session" ? actor.session.instanceKeyRaw : null;
+    return presentTask(instance, row, { decryptKey: key });
+  }
+
+  // ----- wiring ops (shared by rest + mcp) -----
+
+  function setDoc(actor, doc, action) {
+    const check = validateDoc(core, doc);
+    if (!check.ok) throw new Error(`invalid grammar doc: ${check.errors.join("; ")}`);
+    actor.instance.grammarDoc = doc;
+    record(actor, action, { unitCount: unitsOf(doc).length });
+    return doc;
+  }
+
+  // ensure a stored doc is in grammar shape (older/empty stores get a blank doc)
+  function ensureDoc(actor) {
+    const doc = actor.instance.grammarDoc;
+    if (!doc || !Array.isArray(doc.panes)) actor.instance.grammarDoc = defaultDoc();
+    return actor.instance.grammarDoc;
+  }
+
+  const wiringOps = (actor) => ({
+    list_components: async () => ({ components: catalogueOf(core).components, corePresent: core.present }),
+    list_templates: async () => ({
+      templates: [
+        ...catalogueOf(core).templates.map(({ id, name }) => ({ id, name, source: "catalogue" })),
+        ...(actor.instance.savedTemplates || []).map((t) => ({ id: t.id, name: t.name, source: "saved" })),
+      ],
+      corePresent: core.present,
+    }),
+    list_units: async () => ({ units: unitsOf(ensureDoc(actor)), panes: ensureDoc(actor).panes.map((p) => ({ id: p.id, label: p.label })) }),
+    add_unit: async (args) => {
+      const componentId = args.componentId || args.component || args.type;
+      if (!componentId) throw new Error("componentId is required");
+      const doc = ensureDoc(actor);
+      const paneId = args.paneId || doc.panes[0]?.id;
+      const unit = makeUnit(core, componentId, args);
+      let next;
+      if (typeof core.grammar.addUnit === "function") {
+        next = core.grammar.addUnit(doc, paneId, unit, args.index);
+      } else {
+        next = structuredClone(doc);
+        const pane = next.panes.find((p) => p.id === paneId) || next.panes[0];
+        pane.units.push(unit);
+      }
+      setDoc(actor, next, "unit.add");
+      return { unit, units: unitsOf(next) };
+    },
+    remove_unit: async ({ unitId }) => {
+      const doc = ensureDoc(actor);
+      let next;
+      if (typeof core.grammar.removeUnit === "function") {
+        next = core.grammar.removeUnit(doc, unitId);
+      } else {
+        next = structuredClone(doc);
+        for (const pane of next.panes) pane.units = pane.units.filter((u) => u.id !== unitId);
+      }
+      setDoc(actor, next, "unit.remove");
+      return { units: unitsOf(next) };
+    },
+    reorder_unit: async (args) => {
+      let doc = ensureDoc(actor);
+      if (Array.isArray(args.order)) {
+        // apply the requested order within each pane via the core op
+        for (const pane of doc.panes) {
+          const desired = args.order.filter((id) => pane.units.some((u) => u.id === id));
+          desired.forEach((unitId, index) => {
+            doc = typeof core.grammar.reorderUnit === "function"
+              ? core.grammar.reorderUnit(doc, unitId, index)
+              : doc;
+          });
+          if (typeof core.grammar.reorderUnit !== "function") {
+            const byId = new Map(pane.units.map((u) => [u.id, u]));
+            const target = doc.panes.find((p) => p.id === pane.id);
+            target.units = desired.map((id) => byId.get(id))
+              .concat(pane.units.filter((u) => !desired.includes(u.id)));
+          }
+        }
+      } else if (args.unitId) {
+        if (typeof core.grammar.reorderUnit !== "function") throw new Error("grammar core reorderUnit is not available yet");
+        doc = core.grammar.reorderUnit(doc, args.unitId, args.toIndex ?? 0);
+      } else {
+        throw new Error("order (array of unit ids) or unitId + toIndex is required");
+      }
+      setDoc(actor, doc, "unit.reorder");
+      return { units: unitsOf(doc) };
+    },
+    set_binding: async ({ unitId, binding }) => {
+      const doc = ensureDoc(actor);
+      const unit = unitsOf(doc).find((u) => u.id === unitId);
+      if (!unit) throw new Error("no such unit: " + unitId);
+      const bindingString = normalizeBinding(binding, unit.component, core);
+      let next;
+      if (typeof core.grammar.setBinding === "function") {
+        next = core.grammar.setBinding(doc, unitId, bindingString);
+      } else {
+        next = structuredClone(doc);
+        for (const pane of next.panes) for (const u of pane.units) if (u.id === unitId) u.binding = bindingString;
+      }
+      setDoc(actor, next, "unit.set_binding");
+      return { units: unitsOf(next) };
+    },
+    set_settings: async ({ unitId, settings }) => {
+      const doc = ensureDoc(actor);
+      const unit = unitsOf(doc).find((u) => u.id === unitId);
+      if (!unit) throw new Error("no such unit: " + unitId);
+      // builder/mcp send the full settings object; core setSettings is a
+      // patch, so null out removed keys to make it a replace.
+      const patch = { ...(settings || {}) };
+      for (const key of Object.keys(unit.settings || {})) {
+        if (!(key in patch)) patch[key] = null;
+      }
+      let next;
+      if (typeof core.grammar.setSettings === "function") {
+        next = core.grammar.setSettings(doc, unitId, patch);
+      } else {
+        next = structuredClone(doc);
+        for (const pane of next.panes) for (const u of pane.units) if (u.id === unitId) u.settings = settings;
+      }
+      setDoc(actor, next, "unit.set_settings");
+      return { units: unitsOf(next) };
+    },
+    apply_template: async ({ templateId }) => {
+      const saved = (actor.instance.savedTemplates || []).find((t) => t.id === templateId || t.name === templateId);
+      const catalogueTemplate = catalogueOf(core).templates.find((t) => t.id === templateId);
+      const templateDoc = saved?.doc || catalogueTemplate?.doc;
+      if (!templateDoc) throw new Error("no such template: " + templateId);
+      let doc;
+      if (typeof core.grammar.instantiateTemplate === "function") {
+        doc = core.grammar.instantiateTemplate(structuredClone(templateDoc), { registry: registryMap(core) || undefined });
+      } else {
+        doc = structuredClone(templateDoc);
+      }
+      setDoc(actor, doc, "template.apply");
+      return { applied: templateId, units: unitsOf(doc) };
+    },
+    save_template: async ({ name }) => {
+      if (!name) throw new Error("name is required");
+      actor.instance.savedTemplates = actor.instance.savedTemplates || [];
+      const entry = {
+        id: randomId("tpl_"),
+        name: String(name),
+        doc: structuredClone(ensureDoc(actor)),
+        createdAt: new Date().toISOString(),
+      };
+      actor.instance.savedTemplates.push(entry);
+      record(actor, "template.save", { name: entry.name });
+      return { id: entry.id, name: entry.name };
+    },
+    export_dashboard: async () => {
+      const doc = ensureDoc(actor);
+      if (typeof core.grammar.exportDoc === "function") {
+        return { export: core.grammar.exportDoc(structuredClone(doc), registryMap(core) || undefined) };
+      }
+      return { export: JSON.stringify(doc, null, 2) };
+    },
+    import_dashboard: async (args) => {
+      const raw = args.text ?? args.doc ?? args.export;
+      if (raw === undefined || raw === null) throw new Error("doc or text is required");
+      let doc;
+      if (typeof core.grammar.importDoc === "function") {
+        doc = core.grammar.importDoc(raw, registryMap(core) || undefined);
+      } else {
+        doc = typeof raw === "string" ? JSON.parse(raw) : raw;
+      }
+      setDoc(actor, doc, "dashboard.import");
+      return { units: unitsOf(doc) };
+    },
+  });
+
+  function diagnostics(actor) {
+    const instance = actor.instance;
+    const byStatus = {};
+    for (const row of instance.tasks) byStatus[row.status] = (byStatus[row.status] || 0) + 1;
+    return {
+      instanceId: instance.id,
+      username: instance.username,
+      encrypted: instance.encrypted,
+      publicView: instance.publicView,
+      unitCount: unitsOf(instance.grammarDoc).length,
+      taskCount: instance.tasks.length,
+      tasksByStatus: byStatus,
+      tokenCount: instance.tokens.filter((t) => !t.revokedAt).length,
+      auditCount: instance.audit.length,
+      grammarCorePresent: core.present,
+      actor: actorName(actor),
+    };
+  }
+
+  function mcpOps(actor) {
+    return {
+      ...wiringOps(actor),
+      task_create: (args) => createTask(actor, args),
+      task_list: () => listTasks(actor).then((tasks) => ({ tasks })),
+      task_update: (args) => updateTask(actor, args.id, args),
+      task_filter: (args) => listTasks(actor, args).then((tasks) => ({ tasks })),
+      docs_search: async ({ query }) => {
+        const { source, text } = readDocs();
+        const needle = String(query || "").toLowerCase();
+        const hits = text.split("\n")
+          .map((line, i) => ({ line: i + 1, text: line }))
+          .filter((h) => needle && h.text.toLowerCase().includes(needle))
+          .slice(0, 50);
+        return { source, query, hits };
+      },
+      docs_read: async () => {
+        const { source, text } = readDocs();
+        return { source, text: text.slice(0, 20000) };
+      },
+      diagnostics: async () => diagnostics(actor),
+      support_propose: async ({ title, body }) => {
+        const instance = actor.instance;
+        instance.supportProposals = instance.supportProposals || [];
+        const proposal = { id: `prop-${instance.supportProposals.length + 1}`, title: String(title || ""), body: String(body || ""), by: actorName(actor), at: new Date().toISOString(), state: "candidate" };
+        instance.supportProposals.push(proposal);
+        audit(instance, actorName(actor), "support.propose", { proposalId: proposal.id });
+        store.save();
+        return { proposalId: proposal.id, state: proposal.state };
+      },
+    };
+  }
+
+  // ----- html -----
+
+  const css = `
+    *{box-sizing:border-box}
+    body{margin:0;font-family:system-ui,sans-serif;line-height:1.45;background:#111;color:#f2f2f2}
+    main{max-width:720px;margin:0 auto;padding:16px}
+    h1{font-size:1.4rem} h2{font-size:1.1rem;margin-top:28px}
+    label{display:block;margin:12px 0 4px}
+    input,select,textarea,button{font:inherit;font-size:16px;width:100%;min-height:44px;padding:10px;border-radius:8px;border:1px solid #666;background:#1c1c1c;color:#f2f2f2}
+    button{width:auto;cursor:pointer;background:#2a2a2a}
+    button.primary{background:#f2f2f2;color:#111;font-weight:600}
+    .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+    .row>*{flex:1 1 auto}
+    .card{border:1px solid #444;border-radius:10px;padding:12px;margin:10px 0;background:#181818}
+    .chip{display:inline-block;border:1px solid #888;border-radius:999px;padding:1px 8px;margin-right:6px;font-size:.85rem}
+    .muted{color:#bbb} .error{color:#ffb3b3}
+    textarea{min-height:88px}
+    ul{padding-left:20px}
+    @media (min-width:640px){main{padding:24px}}
+  `;
+
+  function loginPage(error = "") {
+    return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dashboard login</title><style>${css}</style></head>
+<body><main>
+<h1>dashboard</h1>
+${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
+<form method="post" action="/login">
+<label for="username">username</label>
+<input id="username" name="username" autocomplete="username" required>
+<label for="passcode">passcode</label>
+<input id="passcode" name="passcode" type="password" autocomplete="current-password" required>
+<p><button class="primary" type="submit">log in</button></p>
+</form>
+<p><button id="passkey" type="button">use passkey</button></p>
+<p id="passkey-msg" class="muted" role="status"></p>
+<script>
+const b64urlToBuf = (s) => {
+  const b64 = s.replaceAll("-","+").replaceAll("_","/");
+  const bin = atob(b64 + "=".repeat((4 - b64.length % 4) % 4));
+  return Uint8Array.from(bin, (c) => c.charCodeAt(0)).buffer;
+};
+document.getElementById("passkey").addEventListener("click", async () => {
+  const msg = document.getElementById("passkey-msg");
+  try {
+    const username = document.getElementById("username").value;
+    const res = await fetch("/api/passkey/options", {
+      method: "POST", headers: {"content-type":"application/json"},
+      body: JSON.stringify({username}),
+    });
+    const options = await res.json();
+    if (!window.PublicKeyCredential) throw new Error("no webauthn");
+    await navigator.credentials.get({publicKey: {
+      challenge: b64urlToBuf(options.challenge),
+      rpId: options.rp.id,
+      timeout: options.timeout,
+      userVerification: "preferred",
+      allowCredentials: [],
+    }});
+    msg.textContent = "passkey accepted — finishing sign-in is not wired yet, use your passcode.";
+  } catch {
+    msg.textContent = "passkey sign-in did not work here — use your passcode.";
+  }
+});
+</script>
+</main></body></html>`;
+  }
+
+  function fallbackRender(instance, tasks) {
+    const units = unitsOf(instance.grammarDoc);
+    const unitHtml = units.length
+      ? units.map((u) => '<div class="card"><strong>' + escapeHtml(u.title || u.component || "unit") + "</strong> " +
+          '<span class="chip">\u25a6 ' + escapeHtml(u.component || "unit") + "</span>" +
+          '<span class="chip">binding: ' + escapeHtml(u.binding || "") + "</span></div>").join("")
+      : '<p class="muted">no units yet — add one in the builder below.</p>';
+    const taskHtml = tasks.map((t) => '<div class="card">' +
+        '<span class="chip">' + escapeHtml(STATUS_MARK[t.status] || t.status) + "</span>" +
+        '<span class="chip">' + escapeHtml(PRIORITY_MARK[t.priority] || t.priority) + "</span>" +
+        (t.group ? '<span class="chip">group: ' + escapeHtml(t.group) + "</span>" : "") +
+        (t.due ? '<span class="chip">due ' + escapeHtml(t.due) + "</span>" : "") +
+        "<div>" + (t.content ? escapeHtml(t.content.title) : "\u25a3 encrypted content") + "</div>" +
+        (t.content?.body ? '<div class="muted">' + escapeHtml(t.content.body) + "</div>" : "") +
+      "</div>").join("");
+    return unitHtml + "<h2>tasks</h2>" + (taskHtml || '<p class="muted">no tasks.</p>');
+  }
+
+  // producer side of the binding contract: binding strings like
+  // tasks:<group>, counts:open, series:week, catalog:projects,
+  // record:focus, notes:digest resolve against this instance's task rows,
+  // shaped to the component's declared dataShape. encrypted rows without a
+  // session key arrive as metadata with an encrypted placeholder title.
+  function dataByBinding(instance, tasks) {
+    const records = tasks.map((t) => ({
+      id: t.id,
+      title: t.content ? t.content.title : "\u25a3 encrypted",
+      detail: t.content?.body || "",
+      summary: t.content?.body || "",
+      body: t.content?.body || "",
+      status: t.status,
+      priority: t.priority,
+      due: t.due,
+      group: t.group,
+      source: t.group || "tasks",
+      time: t.createdAt,
+    }));
+    const byGroup = (group) => {
+      if (!group || group === "all") return records;
+      if (group === "needs-you" || group === "open") return records.filter((r) => r.status !== "done");
+      if (group === "today") return records.filter((r) => r.group === "today" || r.status === "doing");
+      return records.filter((r) => r.group === group);
+    };
+    const data = {};
+    for (const unit of unitsOf(instance.grammarDoc)) {
+      const binding = unit.binding || "tasks:all";
+      if (binding in data) continue;
+      const [source, arg] = binding.split(":");
+      const shape = registryMap(core)?.[unit.component]?.dataShape;
+      if (shape === "count" || source === "counts") {
+        const rows = arg === "open" || !arg
+          ? records.filter((r) => r.status !== "done")
+          : byGroup(String(arg).replace(/-active$/, "")).filter((r) => r.status !== "done");
+        data[binding] = { value: rows.length, label: unit.settings?.label || arg || "open", status: rows.some((r) => r.status === "blocked") ? "blocked" : "ok" };
+      } else if (shape === "series" || source === "series") {
+        const counts = new Map();
+        for (const r of records) counts.set(r.group || "tasks", (counts.get(r.group || "tasks") || 0) + 1);
+        data[binding] = [...counts.entries()].map(([label, value]) => ({ label, value }));
+      } else if (shape === "record" || source === "record") {
+        const first = byGroup(arg === "focus" ? null : arg)[0];
+        data[binding] = first
+          ? { title: first.title, status: first.status, group: first.group || "", due: first.due || "" }
+          : { title: "nothing in focus", status: "open" };
+      } else if (source === "catalog") {
+        data[binding] = byGroup(arg);
+      } else if (source === "notes") {
+        data[binding] = records;
+      } else {
+        data[binding] = byGroup(arg);
+      }
+    }
+    return data;
+  }
+
+  async function renderSection(instance, tasks) {
+    const fn = core.render.renderDashboard || core.grammar.renderDashboard;
+    if (typeof fn === "function" && instance.grammarDoc?.panes) {
+      try {
+        const out = await fn(structuredClone(instance.grammarDoc), dataByBinding(instance, tasks));
+        if (typeof out === "string" && out) return out;
+      } catch { /* fall back to listing; validation errors surface in builder ops */ }
+    }
+    return fallbackRender(instance, tasks);
+  }
+
+  async function dashboardPage(actor) {
+    const instance = actor.instance;
+    const tasks = await listTasks(actor);
+    const rendered = await renderSection(instance, tasks);
+    return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtml(instance.username)} dashboard</title><style>${css}</style></head>
+<body><main>
+<h1>${escapeHtml(instance.username)} dashboard</h1>
+<p>
+<span class="chip">${instance.encrypted ? "▣ encrypted" : "□ unencrypted"}</span>
+<span class="chip">${instance.publicView ? "◎ public view on" : "◉ public view off"}</span>
+</p>
+<section id="dashboard">${rendered}</section>
+
+<h2>add task</h2>
+<form id="task-form">
+<label for="task-title">title</label><input id="task-title" name="title" required>
+<label for="task-body">body</label><textarea id="task-body" name="body"></textarea>
+<label for="task-notes">notes</label><textarea id="task-notes" name="notes"></textarea>
+<div class="row">
+<div><label for="task-status">status</label>
+<select id="task-status" name="status"><option>open</option><option>doing</option><option>done</option><option>blocked</option></select></div>
+<div><label for="task-priority">priority</label>
+<select id="task-priority" name="priority"><option>normal</option><option>high</option><option>low</option></select></div>
+</div>
+<div class="row">
+<div><label for="task-group">group</label><input id="task-group" name="group"></div>
+<div><label for="task-due">due</label><input id="task-due" name="due" type="date"></div>
+</div>
+<p><button class="primary" type="submit">add task</button></p>
+</form>
+<div id="task-list"></div>
+
+<h2>builder</h2>
+<h3>catalogue</h3>
+<div id="catalogue" class="row"></div>
+<h3>units</h3>
+<div id="units"></div>
+<h3>templates</h3>
+<div id="templates" class="row"></div>
+<div class="row">
+<input id="save-template-name" placeholder="template name" aria-label="template name">
+<button id="save-template" type="button">save template</button>
+</div>
+<h3>export / import</h3>
+<label for="export-text">grammar doc</label>
+<textarea id="export-text"></textarea>
+<div class="row">
+<button id="export-btn" type="button">export</button>
+<button id="import-btn" type="button">import</button>
+</div>
+<label><input id="public-view" type="checkbox" style="width:auto;min-height:auto" ${instance.publicView ? "checked" : ""}>
+public view on (anyone with the link sees metadata + counts, never decrypted content)</label>
+
+<h2>tokens</h2>
+<form id="token-form">
+<label for="token-class">token class</label>
+<select id="token-class" name="class"><option value="task">task — read/write tasks</option>
+<option value="wiring">wiring — declarative dashboard wiring</option></select>
+<label for="token-label">label</label><input id="token-label" name="label">
+<p><button class="primary" type="submit">mint token</button></p>
+</form>
+<div id="token-once"></div>
+<div id="token-list"></div>
+
+<h2>what the host can see</h2>
+<p>plaintext on the host: task status, priority, due date, group, timestamps, dashboard layout, token labels/scopes, audit entries. ${instance.encrypted ? "encrypted, host cannot read: task titles, bodies, notes." : "this instance is unencrypted by config: task titles, bodies, notes are plaintext."}</p>
+
+<h2>audit</h2>
+<div id="audit-list"></div>
+
+<form method="post" action="/logout"><p><button type="submit">log out</button></p></form>
+<p id="msg" role="status" class="muted"></p>
+<script>
+const msg = (t) => { document.getElementById("msg").textContent = t; };
+const api = async (path, options = {}) => {
+  const res = await fetch(path, {headers: {"content-type":"application/json"}, ...options});
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ("request failed: " + res.status));
+  return data;
+};
+const el = (tag, text, className) => {
+  const node = document.createElement(tag);
+  if (text != null) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+};
+const statusMark = {open:"○ open", doing:"◐ doing", done:"● done", blocked:"■ blocked"};
+const priorityMark = {high:"▲ high", normal:"● normal", low:"▽ low"};
+
+async function refreshTasks() {
+  const {tasks} = await api("/api/tasks");
+  const list = document.getElementById("task-list");
+  list.replaceChildren(...tasks.map((t) => {
+    const card = el("div", null, "card");
+    card.append(el("span", statusMark[t.status] || t.status, "chip"),
+      el("span", priorityMark[t.priority] || t.priority, "chip"));
+    if (t.group) card.append(el("span", "group: " + t.group, "chip"));
+    if (t.due) card.append(el("span", "due " + t.due, "chip"));
+    card.append(el("div", t.content ? t.content.title : "▣ encrypted content"));
+    if (t.content && t.content.body) card.append(el("div", t.content.body, "muted"));
+    if (t.status !== "done") {
+      const done = el("button", "mark done");
+      done.addEventListener("click", async () => {
+        await api("/api/tasks/" + t.id, {method:"PATCH", body: JSON.stringify({status:"done"})});
+        refreshTasks(); refreshAudit();
+      });
+      card.append(done);
+    }
+    return card;
+  }));
+}
+
+async function refreshBuilder() {
+  const [{components}, {templates}, {units}] = await Promise.all([
+    api("/api/catalogue"), api("/api/templates"), api("/api/units"),
+  ]);
+  const cat = document.getElementById("catalogue");
+  cat.replaceChildren(...(components.length ? components.map((c) => {
+    const b = el("button", "+ " + (c.label || c.name || c.id));
+    b.addEventListener("click", async () => {
+      await api("/api/units", {method:"POST", body: JSON.stringify({componentId: c.id})});
+      msg("unit added"); refreshBuilder(); refreshAudit();
+    });
+    return b;
+  }) : [el("p", "catalogue is empty right now.", "muted")]));
+
+  const tpl = document.getElementById("templates");
+  tpl.replaceChildren(...(templates.length ? templates.map((t) => {
+    const b = el("button", "apply " + (t.name || t.id));
+    b.addEventListener("click", async () => {
+      await api("/api/templates/apply", {method:"POST", body: JSON.stringify({templateId: t.id})});
+      msg("template applied — reload to see the dashboard"); refreshBuilder(); refreshAudit();
+    });
+    return b;
+  }) : [el("p", "no templates yet.", "muted")]));
+
+  const list = document.getElementById("units");
+  list.replaceChildren(...units.map((u, index) => {
+    const card = el("div", null, "card");
+    card.append(el("strong", u.title || u.component || "unit"));
+    card.append(el("span", "▦ " + (u.component || ""), "chip"));
+    if (u.paneId) card.append(el("span", "pane: " + u.paneId, "chip"));
+    const binding = el("input"); binding.value = u.binding || "";
+    binding.setAttribute("aria-label", "binding source name");
+    const settings = el("textarea"); settings.value = JSON.stringify(u.settings || {}, null, 2);
+    settings.setAttribute("aria-label", "settings json");
+    card.append(el("label", "binding (declarative source name, e.g. tasks:needs-you)"), binding,
+      el("label", "settings (json)"), settings);
+    const row = el("div", null, "row");
+    const save = el("button", "save binding + settings");
+    save.addEventListener("click", async () => {
+      try {
+        await api("/api/units/" + u.id + "/binding", {method:"PUT", body: JSON.stringify({binding: binding.value.trim()})});
+        await api("/api/units/" + u.id + "/settings", {method:"PUT", body: JSON.stringify({settings: JSON.parse(settings.value)})});
+        msg("unit saved"); refreshAudit();
+      } catch (err) { msg(String(err.message || err)); }
+    });
+    const up = el("button", "↑ up");
+    up.disabled = index === 0;
+    up.addEventListener("click", async () => {
+      const order = units.map((x) => x.id);
+      [order[index - 1], order[index]] = [order[index], order[index - 1]];
+      await api("/api/units/reorder", {method:"POST", body: JSON.stringify({order})});
+      refreshBuilder(); refreshAudit();
+    });
+    const down = el("button", "↓ down");
+    down.disabled = index === units.length - 1;
+    down.addEventListener("click", async () => {
+      const order = units.map((x) => x.id);
+      [order[index + 1], order[index]] = [order[index], order[index + 1]];
+      await api("/api/units/reorder", {method:"POST", body: JSON.stringify({order})});
+      refreshBuilder(); refreshAudit();
+    });
+    const remove = el("button", "remove");
+    remove.addEventListener("click", async () => {
+      await api("/api/units/" + u.id, {method:"DELETE"});
+      msg("unit removed"); refreshBuilder(); refreshAudit();
+    });
+    row.append(save, up, down, remove);
+    card.append(row);
+    return card;
+  }));
+}
+
+async function refreshTokens() {
+  const {tokens} = await api("/api/tokens");
+  const list = document.getElementById("token-list");
+  list.replaceChildren(...tokens.map((t) => {
+    const card = el("div", null, "card");
+    card.append(el("span", t.class === "task" ? "◆ task" : "◇ wiring", "chip"),
+      el("span", t.revokedAt ? "✕ revoked" : "✓ active", "chip"),
+      el("span", t.label || "(no label)"));
+    if (!t.revokedAt) {
+      const revoke = el("button", "revoke");
+      revoke.addEventListener("click", async () => {
+        await api("/api/tokens/" + t.id, {method:"DELETE"});
+        refreshTokens(); refreshAudit();
+      });
+      card.append(revoke);
+    }
+    return card;
+  }));
+}
+
+async function refreshAudit() {
+  const {audit} = await api("/api/audit");
+  const list = document.getElementById("audit-list");
+  const ul = el("ul");
+  for (const entry of audit.slice(-50).reverse()) {
+    ul.append(el("li", entry.ts + " — " + entry.actor + " — " + entry.action));
+  }
+  list.replaceChildren(ul);
+}
+
+document.getElementById("task-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = new FormData(event.target);
+  await api("/api/tasks", {method:"POST", body: JSON.stringify(Object.fromEntries(form))});
+  event.target.reset(); refreshTasks(); refreshAudit();
+});
+document.getElementById("token-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = new FormData(event.target);
+  const data = await api("/api/tokens", {method:"POST", body: JSON.stringify(Object.fromEntries(form))});
+  const box = document.getElementById("token-once");
+  const label = el("label", "token value — shown once, copy it now");
+  const input = el("input"); input.value = data.token; input.readOnly = true;
+  box.replaceChildren(label, input);
+  refreshTokens(); refreshAudit();
+});
+document.getElementById("save-template").addEventListener("click", async () => {
+  const name = document.getElementById("save-template-name").value.trim();
+  if (!name) { msg("name the template first"); return; }
+  await api("/api/templates/save", {method:"POST", body: JSON.stringify({name})});
+  msg("template saved"); refreshBuilder(); refreshAudit();
+});
+document.getElementById("export-btn").addEventListener("click", async () => {
+  const data = await api("/api/export");
+  document.getElementById("export-text").value =
+    typeof data.export === "string" ? data.export : JSON.stringify(data.export, null, 2);
+});
+document.getElementById("import-btn").addEventListener("click", async () => {
+  try {
+    await api("/api/import", {method:"POST",
+      body: JSON.stringify({text: document.getElementById("export-text").value})});
+    msg("imported — reload to see the dashboard"); refreshBuilder(); refreshAudit();
+  } catch (err) { msg(String(err.message || err)); }
+});
+document.getElementById("public-view").addEventListener("change", async (event) => {
+  await api("/api/public-view", {method:"POST", body: JSON.stringify({enabled: event.target.checked})});
+  msg(event.target.checked ? "public view on" : "public view off"); refreshAudit();
+});
+
+refreshTasks(); refreshBuilder(); refreshTokens(); refreshAudit();
+</script>
+</main></body></html>`;
+  }
+
+  async function publicPage(instance) {
+    const tasks = await Promise.all(instance.tasks.map((row) =>
+      presentTask(instance, row, { includeCipher: false })));
+    const rendered = await renderSection(instance, tasks);
+    return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtml(instance.username)} dashboard</title><style>${css}</style></head>
+<body><main>
+<h1>${escapeHtml(instance.username)} dashboard</h1>
+<p><span class="chip">◎ public view</span>
+<span class="chip">${instance.encrypted ? "▣ encrypted content stays encrypted" : "□ unencrypted"}</span></p>
+${rendered}
+</main></body></html>`;
+  }
+
+  // ----- routes -----
+
+  async function fetchHandler(req) {
+    const url = new URL(req.url);
+    const path = url.pathname;
+    const method = req.method.toUpperCase();
+
+    try {
+      if (path === "/login" && method === "GET") return html(loginPage());
+
+      if (path === "/login" && method === "POST") {
+        const body = await readBody(req);
+        const username = String(body.username || "").trim();
+        const passcode = String(body.passcode || "");
+        const fail = loginFails.get(username.toLowerCase());
+        if (fail && fail.until > Date.now()) {
+          return json({ error: "too many failed logins, wait a bit" }, 429);
+        }
+        const instance = store.getByUsername(username);
+        const ok = instance && await verifyPasscode(passcode, instance.passcodeVerifier);
+        if (!ok) {
+          const entry = fail || { count: 0, until: 0 };
+          entry.count += 1;
+          if (entry.count >= 10) { entry.until = Date.now() + 5 * 60 * 1000; entry.count = 0; }
+          loginFails.set(username.toLowerCase(), entry);
+          if (instance) { audit(instance, "session", "login.failed", {}); store.save(); }
+          if ((req.headers.get("content-type") || "").includes("application/json")) {
+            return json({ error: "wrong username or passcode" }, 401);
+          }
+          return html(loginPage("wrong username or passcode"), 401);
+        }
+        loginFails.delete(username.toLowerCase());
+        let instanceKeyRaw = null;
+        if (instance.encrypted && instance.wrappedKeys?.passphrase) {
+          instanceKeyRaw = await unwrapInstanceKeyWithPasscode(instance.wrappedKeys.passphrase, passcode);
+        }
+        const sessionId = randomId("sess_");
+        sessions.set(sessionId, {
+          instanceId: instance.id,
+          instanceKeyRaw,
+          expiresAt: Date.now() + SESSION_TTL_MS,
+        });
+        audit(instance, "session", "login.success", {});
+        store.save();
+        const secure = url.protocol === "https:" ? "; Secure" : "";
+        const cookie = `${SESSION_COOKIE}=${encodeURIComponent(sessionId)}; Path=/; HttpOnly; SameSite=Lax${secure}`;
+        if ((req.headers.get("content-type") || "").includes("application/json")) {
+          return json({ ok: true, instanceId: instance.id, username: instance.username }, 200, { "set-cookie": cookie });
+        }
+        return new Response(null, { status: 303, headers: { location: "/", "set-cookie": cookie } });
+      }
+
+      if (path === "/logout" && method === "POST") {
+        const sessionId = cookieValue(req, SESSION_COOKIE);
+        if (sessionId) sessions.delete(sessionId);
+        return new Response(null, {
+          status: 303,
+          headers: { location: "/login", "set-cookie": `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0` },
+        });
+      }
+
+      // webauthn options shape is real; enrollment/verification are the owed
+      // device step (see header comment + README), hence honest 501s below.
+      if (path === "/api/passkey/options" && method === "POST") {
+        const body = await readBody(req);
+        const username = String(body.username || "");
+        const challenge = b64encode(randomBytes(32)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+        return json({
+          challenge,
+          rp: { name: "dashboard", id: url.hostname },
+          user: {
+            id: b64encode(new TextEncoder().encode(username || "tenant")).replaceAll("=", ""),
+            name: username,
+            displayName: username,
+          },
+          pubKeyCredParams: [
+            { type: "public-key", alg: -7 },
+            { type: "public-key", alg: -257 },
+          ],
+          timeout: 60000,
+          attestation: "none",
+          authenticatorSelection: { residentKey: "preferred", userVerification: "preferred" },
+          allowCredentials: [],
+        });
+      }
+      if ((path === "/api/passkey/enroll" || path === "/api/passkey/verify") && method === "POST") {
+        return json({ error: "passkey enrollment is not implemented yet; log in with your passcode" }, 501);
+      }
+
+      if (path.startsWith("/view/") && method === "GET") {
+        const instanceId = decodeURIComponent(path.slice("/view/".length));
+        const instance = store.getInstance(instanceId) || store.getByUsername(instanceId);
+        if (!instance || !instance.publicView) {
+          return html(`<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>not public</title>
+<style>${css}</style></head><body><main><h1>not public</h1>
+<p>this dashboard does not have a public view turned on.</p></main></body></html>`, 404);
+        }
+        return html(await publicPage(instance));
+      }
+
+      if (path === "/" && method === "GET") {
+        const actor = await resolveActor(req);
+        if (!actor || actor.kind !== "session") return html(loginPage());
+        return html(await dashboardPage(actor));
+      }
+
+      // everything below needs an actor
+      const actor = await resolveActor(req);
+      const namedInstanceId = url.searchParams.get("instanceId") || url.searchParams.get("instance");
+
+      if (path === "/mcp" && method === "POST") {
+        const denied = guard(actor, { classes: ["task", "wiring"], namedInstanceId });
+        if (denied) return denied;
+        const body = await readBody(req);
+        if (body?.params?.arguments?.instanceId && body.params.arguments.instanceId !== actor.instance.id) {
+          return json({ jsonrpc: "2.0", id: body.id ?? null, error: { code: -32001, message: "cross-tenant access refused" } }, 403);
+        }
+        const response = await handleMcp(body, {
+          tokenClass: actor.kind === "session" ? "session" : actor.tokenClass,
+          ops: mcpOps(actor),
+        });
+        // token class filtering is the boundary for token callers; a logged-in
+        // session (the tenant themselves) may call either class of tool.
+        if (response === null) return new Response(null, { status: 204 });
+        return json(response);
+      }
+
+      if (path === "/api/me" && method === "GET") {
+        const denied = guard(actor, { classes: ["task", "wiring"], namedInstanceId });
+        if (denied) return denied;
+        return json({
+          instanceId: actor.instance.id,
+          username: actor.instance.username,
+          encrypted: actor.instance.encrypted,
+          publicView: actor.instance.publicView,
+          actor: actorName(actor),
+        });
+      }
+
+      if (path === "/api/dashboard" && method === "GET") {
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId });
+        if (denied) return denied;
+        return json({ doc: actor.instance.grammarDoc, tasks: await listTasks(actor) });
+      }
+
+      if (path === "/api/catalogue" && method === "GET") {
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId });
+        if (denied) return denied;
+        return json({ components: catalogueOf(core).components, corePresent: core.present });
+      }
+      if (path === "/api/templates" && method === "GET") {
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId });
+        if (denied) return denied;
+        return json(await wiringOps(actor).list_templates());
+      }
+      if (path === "/api/units" && method === "GET") {
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId });
+        if (denied) return denied;
+        return json(await wiringOps(actor).list_units());
+      }
+      if (path === "/api/units" && method === "POST") {
+        const body = await readBody(req);
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId });
+        if (denied) return denied;
+        return json(await wiringOps(actor).add_unit(body), 201);
+      }
+      if (path === "/api/units/reorder" && method === "POST") {
+        const body = await readBody(req);
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId });
+        if (denied) return denied;
+        return json(await wiringOps(actor).reorder_unit(body));
+      }
+      const unitMatch = path.match(/^\/api\/units\/([^/]+)(\/binding|\/settings)?$/);
+      if (unitMatch) {
+        const unitId = decodeURIComponent(unitMatch[1]);
+        const sub = unitMatch[2];
+        if (method === "DELETE" && !sub) {
+          const denied = guard(actor, { classes: ["wiring"], namedInstanceId });
+          if (denied) return denied;
+          return json(await wiringOps(actor).remove_unit({ unitId }));
+        }
+        if (method === "PUT" && sub === "/binding") {
+          const body = await readBody(req);
+          const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId });
+          if (denied) return denied;
+          return json(await wiringOps(actor).set_binding({ unitId, binding: body.binding ?? body }));
+        }
+        if (method === "PUT" && sub === "/settings") {
+          const body = await readBody(req);
+          const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId });
+          if (denied) return denied;
+          return json(await wiringOps(actor).set_settings({ unitId, settings: body.settings ?? body }));
+        }
+      }
+      if (path === "/api/templates/apply" && method === "POST") {
+        const body = await readBody(req);
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId });
+        if (denied) return denied;
+        return json(await wiringOps(actor).apply_template(body));
+      }
+      if (path === "/api/templates/save" && method === "POST") {
+        const body = await readBody(req);
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId });
+        if (denied) return denied;
+        return json(await wiringOps(actor).save_template(body), 201);
+      }
+      if (path === "/api/export" && method === "GET") {
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId });
+        if (denied) return denied;
+        return json(await wiringOps(actor).export_dashboard());
+      }
+      if (path === "/api/import" && method === "POST") {
+        const body = await readBody(req);
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId });
+        if (denied) return denied;
+        return json(await wiringOps(actor).import_dashboard(body));
+      }
+      if (path === "/api/doc" && method === "GET") {
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId });
+        if (denied) return denied;
+        return json({ doc: actor.instance.grammarDoc });
+      }
+      if (path === "/api/doc" && method === "PUT") {
+        const body = await readBody(req);
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId });
+        if (denied) return denied;
+        return json({ doc: setDoc(actor, body.doc ?? body, "dashboard.put") });
+      }
+
+      if (path === "/api/tasks" && method === "GET") {
+        const denied = guard(actor, { classes: ["task"], namedInstanceId });
+        if (denied) return denied;
+        const filter = Object.fromEntries(url.searchParams);
+        return json({ tasks: await listTasks(actor, filter) });
+      }
+      if (path === "/api/tasks" && method === "POST") {
+        const body = await readBody(req);
+        const denied = guard(actor, { classes: ["task"], namedInstanceId: body.instanceId || namedInstanceId });
+        if (denied) return denied;
+        return json({ task: await createTask(actor, body) }, 201);
+      }
+      const taskMatch = path.match(/^\/api\/tasks\/([^/]+)$/);
+      if (taskMatch && method === "PATCH") {
+        const body = await readBody(req);
+        const denied = guard(actor, { classes: ["task"], namedInstanceId: body.instanceId || namedInstanceId });
+        if (denied) return denied;
+        return json({ task: await updateTask(actor, decodeURIComponent(taskMatch[1]), body) });
+      }
+      if (taskMatch && method === "DELETE") {
+        const denied = guard(actor, { classes: ["task"], namedInstanceId });
+        if (denied) return denied;
+        const id = decodeURIComponent(taskMatch[1]);
+        actor.instance.tasks = actor.instance.tasks.filter((t) => t.id !== id);
+        record(actor, "task.delete", { taskId: id });
+        return json({ ok: true });
+      }
+
+      if (path === "/api/tokens" && method === "GET") {
+        const denied = guard(actor, { namedInstanceId }); // session only
+        if (denied) return denied;
+        return json({
+          tokens: actor.instance.tokens.map(({ id, class: cls, label, createdAt, revokedAt }) =>
+            ({ id, class: cls, label, createdAt, revokedAt })),
+        });
+      }
+      if (path === "/api/tokens" && method === "POST") {
+        const body = await readBody(req);
+        const denied = guard(actor, { namedInstanceId: body.instanceId || namedInstanceId });
+        if (denied) return denied;
+        if (!["task", "wiring"].includes(body.class)) {
+          return json({ error: "class must be task or wiring" }, 400);
+        }
+        const value = randomToken();
+        const token = {
+          id: randomId("tok_"),
+          class: body.class,
+          label: String(body.label || ""),
+          hash: await sha256Hex(value),
+          createdAt: new Date().toISOString(),
+          revokedAt: null,
+        };
+        actor.instance.tokens.push(token);
+        record(actor, "token.mint", { tokenId: token.id, class: token.class, label: token.label });
+        // shown once: this response is the only place the value ever appears.
+        return json({ token: value, id: token.id, class: token.class, label: token.label }, 201);
+      }
+      const tokenMatch = path.match(/^\/api\/tokens\/([^/]+)$/);
+      if (tokenMatch && method === "DELETE") {
+        const denied = guard(actor, { namedInstanceId });
+        if (denied) return denied;
+        const token = actor.instance.tokens.find((t) => t.id === decodeURIComponent(tokenMatch[1]));
+        if (!token) return json({ error: "no such token" }, 404);
+        token.revokedAt = new Date().toISOString();
+        record(actor, "token.revoke", { tokenId: token.id, class: token.class });
+        return json({ ok: true });
+      }
+
+      if (path === "/api/audit" && method === "GET") {
+        const denied = guard(actor, { namedInstanceId }); // session only, tenant-readable
+        if (denied) return denied;
+        return json({ audit: actor.instance.audit });
+      }
+
+      if (path === "/api/public-view" && method === "POST") {
+        const body = await readBody(req);
+        const denied = guard(actor, { namedInstanceId: body.instanceId || namedInstanceId });
+        if (denied) return denied;
+        actor.instance.publicView = Boolean(body.enabled);
+        record(actor, "public_view.set", { enabled: actor.instance.publicView });
+        return json({ publicView: actor.instance.publicView, viewPath: `/view/${actor.instance.id}` });
+      }
+
+      if (path === "/api/diagnostics" && method === "GET") {
+        const denied = guard(actor, { classes: ["task", "wiring"], namedInstanceId });
+        if (denied) return denied;
+        return json(diagnostics(actor));
+      }
+
+      return json({ error: "not found" }, 404);
+    } catch (err) {
+      const message = String(err?.message || err);
+      const status = message.startsWith("no such") ? 404 : 400;
+      return json({ error: message }, status);
+    }
+  }
+
+  return { fetch: fetchHandler, store, core, sessions };
+}
+
+// ---------- cli ----------
+
+if (import.meta.main) {
+  const args = process.argv.slice(2);
+  const storePath = process.env.STORE_PATH || "./data/store.json";
+  const store = new Store({ path: storePath });
+
+  if (args[0] === "provision") {
+    // manual provisioning only: bun src/server.js provision <username> [--unencrypted] [--public] [--agent-key]
+    // passcode comes from PASSCODE env so it stays out of shell history where possible.
+    const username = args[1];
+    const passcode = process.env.PASSCODE;
+    if (!username || !passcode) {
+      console.error("usage: PASSCODE=... bun src/server.js provision <username> [--unencrypted] [--public] [--agent-key]");
+      process.exit(1);
+    }
+    const { instance, agentPrivateKeyJwk } = await provisionInstance(store, {
+      username,
+      passcode,
+      encrypted: !args.includes("--unencrypted"),
+      publicView: args.includes("--public"),
+      generateAgentKey: args.includes("--agent-key"),
+    });
+    console.log(`provisioned ${instance.username} (${instance.id}) encrypted=${instance.encrypted} publicView=${instance.publicView}`);
+    if (agentPrivateKeyJwk) {
+      console.log("agent private key jwk — shown once, store it outside this host:");
+      console.log(JSON.stringify(agentPrivateKeyJwk));
+    }
+  } else {
+    if (process.env.DEMO_SEED === "1" && store.listInstances().length === 0) {
+      const { seedDemo } = await import("../demo/seed.js");
+      const seeded = await seedDemo(store);
+      console.log("demo seeded:", JSON.stringify(seeded, null, 2));
+    }
+    const app = await createApp({ store });
+    const port = Number(process.env.PORT || 8787);
+    Bun.serve({ port, fetch: app.fetch });
+    console.log(`dashboard grammar listening on http://localhost:${port} (store: ${storePath}, grammar core present: ${app.core.present})`);
+  }
+}

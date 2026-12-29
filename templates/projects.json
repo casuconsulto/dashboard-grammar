@@ -1,0 +1,61 @@
+{
+  "name": "projects",
+  "panes": [
+    {
+      "id": "active",
+      "label": "active",
+      "units": [
+        {
+          "binding": "catalog:projects",
+          "component": "catalog-reader",
+          "id": "project-catalog",
+          "settings": {
+            "kind": "projects",
+            "limit": 100
+          },
+          "shape": "list-of-records",
+          "title": "projects"
+        },
+        {
+          "binding": "counts:projects-active",
+          "component": "count-card",
+          "id": "active-count",
+          "settings": {
+            "label": "active projects"
+          },
+          "shape": "count",
+          "title": "active"
+        }
+      ]
+    },
+    {
+      "id": "focus",
+      "label": "focus",
+      "units": [
+        {
+          "binding": "record:focus",
+          "component": "record-card",
+          "id": "focus-record",
+          "shape": "record",
+          "title": "focus"
+        },
+        {
+          "binding": "tasks:projects",
+          "component": "task-list",
+          "id": "project-tasks",
+          "settings": {
+            "limit": 20
+          },
+          "shape": "list-of-records",
+          "title": "next steps"
+        }
+      ]
+    }
+  ],
+  "shell": {
+    "banner": true,
+    "search": true
+  },
+  "title": "projects",
+  "version": 1
+}

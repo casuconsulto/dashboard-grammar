@@ -1,0 +1,27 @@
+{
+  "name": "minimal",
+  "panes": [
+    {
+      "id": "main",
+      "label": "main",
+      "units": [
+        {
+          "binding": "tasks:needs-you",
+          "component": "task-list",
+          "id": "main-list",
+          "settings": {
+            "limit": 10
+          },
+          "shape": "list-of-records",
+          "title": "needs you"
+        }
+      ]
+    }
+  ],
+  "shell": {
+    "banner": true,
+    "search": false
+  },
+  "title": "minimal",
+  "version": 1
+}

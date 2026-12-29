@@ -1,0 +1,1 @@
+{"casu":{"index":"README.md","traits":["agent","library/cli"],"type":"system"},"description":"multi-tenant dashboard grammar: units, builder, templates, mcp, split-field encryption","name":"dashboard-grammar","private":true,"scripts":{"seed":"bun demo/seed.js ./data/store.json","start":"bun src/server.js","test":"bun test"},"type":"module","version":"1.0.0"}
