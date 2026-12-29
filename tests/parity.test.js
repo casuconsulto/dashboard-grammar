@@ -212,3 +212,43 @@ describe("sections template and seed", () => {
     expect(store.serialize().toLowerCase()).not.toContain("sober");
   });
 });
+
+describe("oz parity defects dec 29", () => {
+  test("chart connects per-axis scored points across partial entries, breaks >36h", () => {
+    const axes = [
+      { key: "a", label: "axis a", glyph: "◆", polarity: "neg", color: "#41ff70" },
+      { key: "b", label: "axis b", glyph: "●", polarity: "pos", color: "#a4e8b0" },
+    ];
+    const html = renderComponent("multi-axis-series", [
+      { date: "2027-01-01", timestamp: "2027-01-01T12:00:00", values: { a: 5 } },
+      { date: "2027-01-01", timestamp: "2027-01-01T18:00:00", values: { b: 5 } },
+      { date: "2027-01-02", timestamp: "2027-01-02T12:00:00", values: { a: 6 } },
+      { date: "2027-01-02", timestamp: "2027-01-02T18:00:00", values: { b: 6 } },
+      { date: "2027-01-05", timestamp: "2027-01-05T12:00:00", values: { a: 1, b: 1 } },
+    ], { axes, max: 10 });
+    expect((html.match(/<polyline/g) || []).length).toBe(2);
+    expect(html).toContain('stroke="#41ff70"');
+    expect(html).toContain('stroke="#a4e8b0"');
+    expect(html).not.toContain("no scores");
+  });
+  test("recent rows are scored entries only, empty records excluded", () => {
+    const axes = [{ key: "a", label: "axis a", glyph: "◆", polarity: "neg" }];
+    const html = renderComponent("multi-axis-series", [
+      { date: "2027-01-01", values: { a: 5 } },
+      { date: "2027-01-02", values: { a: null } },
+      { date: "2027-01-02", values: {} },
+    ], { axes, max: 10, recent: 5 });
+    expect(html).toContain("2027-01-01");
+    expect(html).not.toContain("no scores");
+  });
+  test("entry rows open detail only when taskId present (authed wiring)", () => {
+    const authed = renderComponent("grouped-list", [
+      { title: "one", group: "g", taskId: "t1", status: "needs_you" },
+    ], { limit: 5 });
+    expect(authed).toContain('data-entry-open="t1"');
+    const pub = renderComponent("grouped-list", [
+      { title: "one", group: "g", status: "needs_you" },
+    ], { limit: 5 });
+    expect(pub).not.toContain("data-entry-open");
+  });
+});

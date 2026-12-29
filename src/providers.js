@@ -254,7 +254,7 @@ function groupRecords(data, audience, wantNeedsYou) {
       .sort((a, b) => byPriority(a, b));
     for (const it of items) {
       const rec = {
-        id: it.id, taskId: it.id,
+        id: it.id,
         title: it.headline || it.title || "untitled",
         detail: it.summary || "",
         details: it.details || "",
@@ -262,7 +262,10 @@ function groupRecords(data, audience, wantNeedsYou) {
         date: it.date || "", group: g.area || "items",
       };
       if (g.tone) rec.groupNote = g.tone;
+      if (it.source && typeof it.source === "object")
+        rec.source = { label: it.source.label || "source", url: it.source.url || "" };
       if (audience === "authed") {
+        rec.taskId = it.id;
         // authed-only affordances: dispatch form + status ride the record;
         // public mapping never copies them (and scrubPublic drops them too).
         rec.request = it.request || "";
@@ -336,7 +339,7 @@ export function mapDashboardPayload(data, { audience = "authed", now = new Date(
     }
     const time = typeof e.timestamp === "string" && e.timestamp.includes("T")
       ? e.timestamp.slice(11, 16) : (e.time || "");
-    const rec = { date: e.date, time, values };
+    const rec = { date: e.date, time, timestamp: e.timestamp || "", values };
     const note = typeof e.note === "string" ? e.note : "";
     if (note) rec.detail = note;
     return rec;

@@ -1125,26 +1125,48 @@ document.getElementById("passkey").addEventListener("click", async () => {
     } catch (err) {
       return words + `<p class="error">◆ dashboard render failed: ${escapeHtml(String(err?.message || err))}</p>`;
     }
-    // dispatch parity (authed only): group items carry their task id and
-    // get an instruction form; submission + status poll are session-gated
-    // routes below. no check-off: canonical has none, none invented here.
+    // entry detail + dispatch reveal (authed only, tenant custom
+    // wiring over base grouped/work rows): clicking an entry opens
+    // its sheet — full details, copy-request, bidipoqo dispatch box
+    // with suggestion + confirm. no bottom form wall. public view
+    // gets none of this (zero action affordances).
     let dispatch = "";
     if (audience === "authed") {
-      const items = [...(data["groups:needs-you"] || []), ...(data["groups:still-on-board"] || [])]
-        .filter((r) => r.taskId);
-      if (items.length) {
-        dispatch = `<section id="dispatch"><h2>dispatch</h2>` + items.map((r) => `
-<div class="card dispatch-card">
-<strong>${escapeHtml(r.title)}</strong>
-<span class="chip">▸ ${escapeHtml(r.group || "")}</span>
-${r.dispatch_state ? `<span class="chip">■ dispatch: ${escapeHtml(r.dispatch_state)}</span>` : ""}
-${r.request ? `<div class="muted">${escapeHtml(r.request)}</div>` : ""}
+      const items = [...(data["groups:needs-you"] || []), ...(data["groups:still-on-board"] || []),
+        ...(data["projects:in-motion"] || [])].filter((r) => r.taskId);
+      const seen = new Set();
+      const uniq = items.filter((r) => !seen.has(r.taskId) && seen.add(r.taskId));
+      if (uniq.length) {
+        const suggestion = (r) => {
+          const req = String(r.request || "").trim();
+          if (req && !req.startsWith("None")) return req;
+          if (r.status === "waiting") return "check whether the thing this is waiting on has moved, and report back what changed.";
+          if (r.status === "needs_you") return "do the prep for this so oz only has to make the call — report back what the call is and what you recommend.";
+          return "look at this task and either do it or report back what's blocking it and what should happen next.";
+        };
+        dispatch = `<div class="dg-entry-overlay" id="entryOverlay" hidden><div class="dg-entry-sheet" role="dialog" aria-modal="true" aria-label="entry detail">` +
+          `<button type="button" class="btn" data-entry-close aria-label="close">✕ close</button>` +
+          uniq.map((r) => `
+<section data-entry-sheet="${escapeHtml(r.taskId)}" hidden>
+<p class="muted">${escapeHtml(r.group || r.tag || "entry")}</p>
+<h2>${escapeHtml(r.title)}</h2>
+${r.detail ? `<p>${escapeHtml(r.detail)}</p>` : ""}
+<div class="dg-sheet-meta"><span class="chip">▸ ${escapeHtml(r.status || "")}</span>${r.priority ? `<span class="chip">${escapeHtml(r.priority)}</span>` : ""}${r.date ? `<span class="chip">${escapeHtml(r.date)}</span>` : ""}${r.dispatch_state ? `<span class="chip">■ dispatch: ${escapeHtml(r.dispatch_state)}</span>` : ""}</div>
+${r.details ? `<h3>the details</h3><p>${escapeHtml(r.details)}</p>` : ""}
+${r.source?.url ? `<h3>source</h3><p><a href="${escapeHtml(r.source.url)}" target="_blank" rel="noopener">${escapeHtml(r.source.label || "source")}</a></p>` : ""}
+${r.dispatch_report ? `<h3>dispatch report</h3><p>${escapeHtml(r.dispatch_report)}</p>` : ""}
+${r.request ? `<h3>continue with Muse</h3><textarea readonly data-request-box>${escapeHtml(r.request)}</textarea><p><button type="button" class="btn" data-copy-request>copy request</button></p>` : ""}
+<h3>dispatch to Muse</h3>
 <form class="dispatch-form" data-task-id="${escapeHtml(r.taskId)}">
-<label>instruction for tacitus<input name="instruction" required maxlength="2000"></label>
+<p class="muted"><b>suggestion:</b> ${escapeHtml(suggestion(r))}</p>
+<label>instruction<textarea name="instruction" required maxlength="2000">${escapeHtml(suggestion(r))}</textarea></label>
 <p><button type="submit">dispatch</button>
 <button type="button" class="dispatch-status">status</button></p>
+<div class="dispatch-confirm" hidden><p>this wakes a worker — send?</p>
+<p><button type="button" class="dispatch-send">send</button>
+<button type="button" class="dispatch-cancel">cancel</button></p></div>
 <p class="dispatch-msg muted" role="status"></p>
-</form></div>`).join("") + `</section>`;
+</form></section>`).join("") + `</div></div>`;
       }
     }
     return words + rendered + dispatch;
@@ -1266,6 +1288,44 @@ ${r.request ? `<div class="muted">${escapeHtml(r.request)}</div>` : ""}
       applyFilter();
     });
   }
+  for(var col of document.querySelectorAll("[data-collapse-unit]")){
+    col.addEventListener("click",function(){
+      var body=this.closest(".dg-unit").querySelector("[data-unit-body]");
+      var open=this.getAttribute("aria-expanded")==="true";
+      if(body)body.hidden=open;
+      this.setAttribute("aria-expanded",String(!open));
+      this.textContent=open?"▸":"▾";
+    });
+  }
+  for(var solo of document.querySelectorAll("[data-axis-solo]")){
+    solo.addEventListener("click",function(){
+      var fig=this.closest(".dg-multi-axis"); if(!fig)return;
+      var key=this.getAttribute("data-axis-solo");
+      var active=this.getAttribute("aria-pressed")==="true";
+      for(var chip of fig.querySelectorAll("[data-axis-solo]"))
+        chip.setAttribute("aria-pressed",String(!active&&chip===this));
+      for(var el of fig.querySelectorAll("[data-axis-series]"))
+        el.style.opacity=(!active&&el.getAttribute("data-axis-series")!==key)?"0.12":"";
+    });
+  }
+  for(var mt of document.querySelectorAll("[data-markers-toggle]")){
+    mt.addEventListener("click",function(){
+      var fig=this.closest(".dg-multi-axis"); if(!fig)return;
+      var on=this.getAttribute("aria-pressed")==="true";
+      this.setAttribute("aria-pressed",String(!on));
+      this.textContent=on?"markers: dots":"markers: emoji";
+      for(var m of fig.querySelectorAll(".dg-marker"))m.style.display=on?"none":"";
+    });
+  }
+  for(var exp of document.querySelectorAll("[data-expand-rows]")){
+    exp.addEventListener("click",function(){
+      var scope=this.closest(".dg-digest-group")||this.closest(".dg-unit")||document;
+      var open=this.getAttribute("aria-expanded")==="true";
+      for(var row of scope.querySelectorAll("[data-expandable-row]"))row.hidden=open;
+      this.setAttribute("aria-expanded",String(!open));
+      this.textContent=open?this.textContent.replace("▾","▸"):this.textContent.replace("▸","▾");
+    });
+  }
   for(var tab of document.querySelectorAll("[data-pane-tab]")){
     tab.addEventListener("click",function(){
       var paneId=tab.getAttribute("data-pane-tab");
@@ -1296,11 +1356,40 @@ ${r.request ? `<div class="muted">${escapeHtml(r.request)}</div>` : ""}
     });
   }
   ${dispatch ? `
+  var entryOverlay=document.getElementById("entryOverlay");
+  function closeEntry(){ if(!entryOverlay)return; entryOverlay.hidden=true; entryOverlay.classList.remove("open"); document.body.style.overflow=""; }
+  for(var opener of document.querySelectorAll("[data-entry-open]")){
+    opener.addEventListener("click",function(){
+      if(!entryOverlay)return;
+      var id=this.getAttribute("data-entry-open");
+      for(var sheet of entryOverlay.querySelectorAll("[data-entry-sheet]"))
+        sheet.hidden=sheet.getAttribute("data-entry-sheet")!==id;
+      entryOverlay.hidden=false; entryOverlay.classList.add("open");
+      document.body.style.overflow="hidden";
+      var close=entryOverlay.querySelector("[data-entry-close]"); if(close)close.focus();
+    });
+  }
+  if(entryOverlay){
+    entryOverlay.addEventListener("click",function(e){ if(e.target===entryOverlay)closeEntry(); });
+    var closeBtn=entryOverlay.querySelector("[data-entry-close]");
+    if(closeBtn)closeBtn.addEventListener("click",closeEntry);
+    document.addEventListener("keydown",function(e){ if(e.key==="Escape")closeEntry(); });
+    for(var copyBtn of entryOverlay.querySelectorAll("[data-copy-request]")){
+      copyBtn.addEventListener("click",function(){
+        var box=this.closest("[data-entry-sheet]").querySelector("[data-request-box]");
+        if(box&&navigator.clipboard)navigator.clipboard.writeText(box.value);
+        this.textContent="copied";
+      });
+    }
+  }
   for(var form of document.querySelectorAll(".dispatch-form")){
     (function(form){
       var msg=form.querySelector(".dispatch-msg");
       form.addEventListener("submit",async function(event){
         event.preventDefault();
+        var confirmBox=form.querySelector(".dispatch-confirm");
+        if(confirmBox&&confirmBox.hidden){confirmBox.hidden=false;return;}
+        if(confirmBox)confirmBox.hidden=true;
         var instruction=form.querySelector("[name=instruction]").value.trim();
         if(!instruction)return;
         msg.textContent="dispatching…";
@@ -1313,6 +1402,10 @@ ${r.request ? `<div class="muted">${escapeHtml(r.request)}</div>` : ""}
             :"dispatch failed: "+(data.error||res.status);
         }catch{msg.textContent="dispatch failed: network";}
       });
+      var sendBtn=form.querySelector(".dispatch-send");
+      if(sendBtn)sendBtn.addEventListener("click",function(){form.requestSubmit();});
+      var cancelBtn=form.querySelector(".dispatch-cancel");
+      if(cancelBtn)cancelBtn.addEventListener("click",function(){form.querySelector(".dispatch-confirm").hidden=true;});
       form.querySelector(".dispatch-status").addEventListener("click",async function(){
         try{
           var res=await fetch("/api/dispatch-status?task_id="+encodeURIComponent(form.dataset.taskId));

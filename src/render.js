@@ -128,7 +128,8 @@ function renderUnit(unit, registryMap, dataByBinding, index = 0) {
     `<div class="dg-unit-head"><span class="dg-isq ${UNIT_TONES[index % UNIT_TONES.length]}" aria-hidden="true">${esc(glyph)}</span>` +
     `<h2 class="dg-unit-title">${esc(title)}</h2>` +
     (countLabel ? `<span class="dg-unit-count">${esc(countLabel)}</span>` : "") +
-    `</div>${body}` +
+    `<button type="button" class="dg-collapse" data-collapse-unit aria-expanded="true" aria-label="collapse ${esc(title)}">▾</button>` +
+    `</div><div data-unit-body>${body}</div>` +
     `<p class="dg-no-results" data-no-results hidden>${esc(statusLabel("bad", "no results for current search"))}</p></section>`;
 }
 
@@ -182,6 +183,13 @@ button.dg-pill[aria-pressed="true"]{background:var(--dg-ink,#f2f2f2);color:var(-
 .dg-readout-value{font-size:1.15rem}
 .dg-multi-axis{margin:0}
 .dg-multi-axis svg{display:block;height:auto}
+.dg-entry-open{background:none;border:0;padding:0;font:inherit;color:inherit;cursor:pointer;text-align:left;text-decoration:underline;text-underline-offset:3px}
+.dg-entry-overlay{position:fixed;inset:0;background:rgba(5,5,5,.72);display:none;align-items:flex-end;justify-content:center;z-index:60}
+.dg-entry-overlay.open{display:flex}
+.dg-entry-sheet{background:var(--dg-card,#111);color:var(--dg-ink,inherit);width:100%;max-width:560px;max-height:88vh;overflow:auto;border:2px solid var(--dg-btn-line,currentColor);padding:22px}
+@media(min-width:700px){.dg-entry-overlay{align-items:center;padding:20px}}
+.dg-entry-sheet textarea{width:100%;min-height:76px}
+.dg-entry-sheet .dg-sheet-meta{display:flex;gap:.5rem;flex-wrap:wrap;margin:.6rem 0}
 `.trim();
 
 /** lay a pane's units out per the theme definition: main column,

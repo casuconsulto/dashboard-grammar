@@ -1079,7 +1079,7 @@ export function selectorHeadHtml() {
 }
 
 export function petHtml() {
-  return `<figure class="dash-pet"><canvas data-casu-pet data-cols="44" data-pet-battery tabindex="0" role="img" aria-label="tacitus, the pet — a sentient ascii smudge"></canvas><figcaption data-pet-caption>tacitus. he changes with the theme.</figcaption></figure>
+  return `<figure class="dash-pet"><canvas data-casu-pet data-cols="44" width="264" height="264" data-pet-battery tabindex="0" role="img" aria-label="tacitus, the pet — a sentient ascii smudge"></canvas><figcaption data-pet-caption>tacitus. he changes with the theme.</figcaption></figure>
 <script src="/pet.js" defer></script>`;
 }
 

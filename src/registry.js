@@ -255,15 +255,17 @@ function groupedList(data, settings = {}) {
     groups.get(group).push(r);
   }
   return `<div class="dg-grouped">` + [...groups.entries()].map(([group, items]) => {
-    const shown = items.slice(0, perGroup);
+    const shown = items;
     const note = items.find((r) => r?.groupNote)?.groupNote;
-    const lines = shown.map((r) =>
-      `<li class="dg-row" ${searchAttrs(`${group} ${titleOf(r)} ${detailOf(r)} ${r?.status ?? ""}`)}>` +
-      `<span class="dg-row-title">${esc(titleOf(r))}</span>` +
+    const lines = shown.map((r, ri) =>
+      `<li class="dg-row"${ri >= perGroup ? " hidden data-expandable-row" : ""} ${searchAttrs(`${group} ${titleOf(r)} ${detailOf(r)} ${r?.status ?? ""}`)}>` +
+      (r?.taskId
+        ? `<button type="button" class="dg-row-title dg-entry-open" data-entry-open="${esc(r.taskId)}" aria-haspopup="dialog">${esc(titleOf(r))}</button>`
+        : `<span class="dg-row-title">${esc(titleOf(r))}</span>`) +
       (detailOf(r) ? `<span class="dg-row-detail">${esc(detailOf(r))}</span>` : "") +
       (rowMeta(r) ? `<span class="dg-row-meta">${esc(rowMeta(r))}</span>` : "") + `</li>`).join("");
-    const more = items.length > shown.length
-      ? `<p class="dg-row-meta">${esc(statusLabel("reference", `${items.length - shown.length} more in ${group}`))}</p>` : "";
+    const more = items.length > perGroup
+      ? `<p><button type="button" class="dg-expand" data-expand-rows aria-expanded="false">▸ ${items.length - perGroup} more in ${esc(group)}</button></p>` : "";
     return `<div class="dg-digest-group"><h3 class="dg-group-title">` +
       `${esc(statusLabel("reference", group))} (${items.length} ${items.length === 1 ? "item" : "items"})</h3>` +
       `<ul class="dg-list dg-grouped-list">${lines}</ul>${more}` +
@@ -272,20 +274,24 @@ function groupedList(data, settings = {}) {
 }
 
 function workList(data, settings = {}) {
-  const rows = asList(data).slice(0, limitOf(settings, 20));
+  const allRows = asList(data);
+  const rows = allRows;
   if (!rows.length) return emptyHtml(settings, "no work in motion");
-  const total = asList(data).length;
-  const lines = rows.map((r) => {
+  const total = allRows.length;
+  const shownLimit = limitOf(settings, 20);
+  const lines = rows.map((r, ri) => {
     const note = r?.note ?? r?.stall;
     const noteLabel = settings.noteLabel || (r?.stall ? "stalled" : "note");
-    return `<li class="dg-row" ${searchAttrs(`${titleOf(r)} ${detailOf(r)} ${r?.status ?? ""} ${r?.tag ?? r?.area ?? ""}`)}>` +
-      `<span class="dg-row-title">${esc(titleOf(r))}</span>` +
+    return `<li class="dg-row"${ri >= shownLimit ? " hidden data-expandable-row" : ""} ${searchAttrs(`${titleOf(r)} ${detailOf(r)} ${r?.status ?? ""} ${r?.tag ?? r?.area ?? ""}`)}>` +
+      (r?.taskId
+        ? `<button type="button" class="dg-row-title dg-entry-open" data-entry-open="${esc(r.taskId)}" aria-haspopup="dialog">${esc(titleOf(r))}</button>`
+        : `<span class="dg-row-title">${esc(titleOf(r))}</span>`) +
       (detailOf(r) ? `<span class="dg-row-detail">${esc(detailOf(r))}</span>` : "") +
       (note ? `<span class="dg-row-detail">${esc(statusLabel("warn", `${noteLabel}: ${note}`))}</span>` : "") +
       (rowMeta(r) ? `<span class="dg-row-meta">${esc(rowMeta(r))}</span>` : "") + `</li>`;
   }).join("");
-  const more = total > rows.length
-    ? `<p class="dg-row-meta">${esc(statusLabel("reference", `${total - rows.length} more`))}</p>` : "";
+  const more = total > shownLimit
+    ? `<p><button type="button" class="dg-expand" data-expand-rows aria-expanded="false">▸ ${total - shownLimit} more</button></p>` : "";
   return `<ul class="dg-list dg-work-list">${lines}</ul>${more}`;
 }
 
@@ -381,15 +387,27 @@ function multiAxisSeries(data, settings = {}) {
     const glyph = axis.glyph || "▸";
     const value = latest[i] ? String(latest[i].v) : "—";
     const shown = `${value} / ${max}`;
-    return `<span class="dg-pill dg-readout-cell" data-axis="${esc(axis.key)}" data-polarity="${esc(axis.polarity || "pos")}" ${searchAttrs(`${axis.label} ${shown}`)}>` +
+    return `<button type="button" class="dg-pill dg-readout-cell" data-axis="${esc(axis.key)}" data-axis-solo="${esc(axis.key)}" aria-pressed="false" data-polarity="${esc(axis.polarity || "pos")}" ${searchAttrs(`${axis.label} ${shown}`)}>` +
       `<b class="dg-readout-value">${esc(value)}</b>` +
-      `<span class="dg-readout-label">${esc(glyph)} ${esc(axis.label)} / ${esc(max)}</span></span>`;
+      `<span class="dg-readout-label">${esc(glyph)} ${esc(axis.label)} / ${esc(max)}</span></button>`;
   }).join("");
   const pos = axes.filter((a) => a.polarity !== "neg");
   const neg = axes.filter((a) => a.polarity === "neg");
-  const width = 640, halfH = 110, splitY = pos.length && neg.length ? halfH + 14 : halfH;
-  const height = (pos.length && neg.length ? halfH * 2 + 28 : halfH) + 22;
-  const x = (i) => entries.length === 1 ? width / 2 : 36 + (i / (entries.length - 1)) * (width - 48);
+  const width = 880, halfH = 164, splitY = pos.length && neg.length ? halfH + 16 : halfH;
+  const height = (pos.length && neg.length ? halfH * 2 + 32 : halfH) + 24;
+  const msOf = (entry) => {
+    const t = Date.parse(entry?.timestamp || entry?.date || "");
+    return Number.isFinite(t) ? t : null;
+  };
+  const times = entries.map(msOf).filter((t) => t !== null);
+  const t0 = times.length ? Math.min(...times) : 0;
+  const t1 = times.length ? Math.max(...times) : 1;
+  const x = (i) => {
+    const t = msOf(entries[i]);
+    if (t === null || t1 <= t0)
+      return entries.length === 1 ? width / 2 : 44 + (i / (entries.length - 1)) * (width - 56);
+    return 44 + ((t - t0) / (t1 - t0)) * (width - 56);
+  };
   const yFor = (axis, v) => axis.polarity === "neg"
     ? splitY + 14 + (v / max) * (halfH - 20)
     : splitY - (v / max) * (halfH - 20);
@@ -398,35 +416,39 @@ function multiAxisSeries(data, settings = {}) {
     `preserveAspectRatio="xMinYMin meet">`;
   for (const v of [0, max / 2, max]) {
     if (pos.length) svg += `<text x="30" y="${yFor(pos[0], v) + 4}" class="dg-svg-label" text-anchor="end">${esc(v)}</text>` +
-      `<line x1="36" y1="${yFor(pos[0], v)}" x2="${width - 12}" y2="${yFor(pos[0], v)}" stroke="currentColor" stroke-opacity=".25"></line>`;
+      `<line x1="44" y1="${yFor(pos[0], v)}" x2="${width - 12}" y2="${yFor(pos[0], v)}" stroke="currentColor" stroke-opacity=".25"></line>`;
     if (neg.length) svg += `<text x="30" y="${yFor(neg[0], v) + 4}" class="dg-svg-label" text-anchor="end">${esc(v)}</text>` +
-      `<line x1="36" y1="${yFor(neg[0], v)}" x2="${width - 12}" y2="${yFor(neg[0], v)}" stroke="currentColor" stroke-opacity=".25"></line>`;
+      `<line x1="44" y1="${yFor(neg[0], v)}" x2="${width - 12}" y2="${yFor(neg[0], v)}" stroke="currentColor" stroke-opacity=".25"></line>`;
   }
-  svg += `<line x1="36" y1="${splitY}" x2="${width - 12}" y2="${splitY}" stroke="currentColor"></line>`;
+  svg += `<line x1="44" y1="${splitY}" x2="${width - 12}" y2="${splitY}" stroke="currentColor"></line>`;
   axes.forEach((axis, axisIndex) => {
     const dash = AXIS_DASHES[axisIndex % AXIS_DASHES.length];
     let run = [];
+    let prevMs = null;
     const flush = () => {
       if (run.length > 1)
         svg += `<polyline points="${run.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ")}" fill="none" ` +
-          `stroke="currentColor" stroke-width="2"${dash ? ` stroke-dasharray="${dash}"` : ""}></polyline>`;
+          `data-axis-series="${esc(axis.key)}" stroke="${esc(axis.color || "currentColor")}" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"${dash ? ` stroke-dasharray="${dash}"` : ""}></polyline>`;
       run = [];
     };
     entries.forEach((entry, i) => {
       const v = valueOf(entry, axis);
-      if (v === null) { flush(); return; }
+      if (v === null) return; // partial entry: this axis unscored here, not a break
+      const ms = msOf(entry);
+      if (prevMs !== null && ms !== null && ms - prevMs > 36 * 3600000) flush();
       run.push([x(i), yFor(axis, Math.max(0, Math.min(max, v)))]);
+      if (ms !== null) prevMs = ms;
     });
     flush();
     entries.forEach((entry, i) => {
       const v = valueOf(entry, axis);
       if (v === null) return;
       svg += `<text x="${x(i).toFixed(1)}" y="${yFor(axis, Math.max(0, Math.min(max, v))).toFixed(1)}" ` +
-        `class="dg-svg-label" text-anchor="middle"><title>${esc(axis.label)} ${esc(v)} · ${esc(entry?.date ?? "")}</title>${esc(axis.glyph || "▸")}</text>`;
+        `class="dg-svg-label dg-marker" data-axis-series="${esc(axis.key)}" text-anchor="middle"><title>${esc(axis.label)} ${esc(v)} · ${esc(entry?.date ?? "")}</title>${esc(axis.glyph || "▸")}</text>`;
     });
   });
   const firstDate = entries[0]?.date ?? "", lastDate = entries[entries.length - 1]?.date ?? "";
-  svg += `<text x="36" y="${height - 4}" class="dg-svg-label">${esc(firstDate)}</text>` +
+  svg += `<text x="44" y="${height - 4}" class="dg-svg-label">${esc(firstDate)}</text>` +
     `<text x="${width - 12}" y="${height - 4}" class="dg-svg-label" text-anchor="end">${esc(lastDate)}</text></svg>`;
   const statLine = (label, fn) => {
     const half = (list) => list.map((axis) => {
@@ -439,7 +461,9 @@ function multiAxisSeries(data, settings = {}) {
   const avg = statLine("averages", (vals) => (vals.reduce((a, b) => a + b, 0) / vals.length).toFixed(1));
   const high = statLine("highest", (vals) => String(Math.max(...vals)));
   const recentCount = Number.isFinite(settings.recent) ? Math.max(0, Math.floor(settings.recent)) : 5;
-  const recent = entries.slice(-recentCount).reverse().map((entry) => {
+  const scoredEntries = entries.filter((entry) =>
+    axes.some((axis) => valueOf(entry, axis) !== null));
+  const recent = scoredEntries.slice(-recentCount).reverse().map((entry) => {
     const scored = axes.map((axis) => {
       const v = valueOf(entry, axis);
       return v === null ? "" : `${axis.glyph || "▸"} ${axis.label} ${v}`;
@@ -449,7 +473,8 @@ function multiAxisSeries(data, settings = {}) {
       `<span class="dg-row-detail">${esc(scored || "no scores")}</span>` +
       (entry?.detail ? `<span class="dg-row-detail">${esc(entry.detail)}</span>` : "") + `</li>`;
   }).join("");
-  return `<figure class="dg-multi-axis"><div class="dg-chip-row dg-readout">${chips}</div>${svg}` +
+  return `<figure class="dg-multi-axis"><div class="dg-chip-row dg-readout">${chips}</div>` +
+    `<p><button type="button" data-markers-toggle aria-pressed="true">markers: emoji</button></p>${svg}` +
     (avg ? `<figcaption class="dg-row-meta">${esc(avg)}</figcaption>` : "") +
     (high ? `<figcaption class="dg-row-meta">${esc(high)}</figcaption>` : "") +
     `<figcaption class="dg-row-meta">${esc(statusLabel("reference",

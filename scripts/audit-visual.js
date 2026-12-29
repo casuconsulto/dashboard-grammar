@@ -28,7 +28,7 @@ const PAYLOAD = {
   basics: ["44°F partly cloudy", "IOP 18:00", "2 meetings this week"],
   groups: [
     { area: "Systems", tone: "synthetic group note", items: [
-      { id: "task-a", headline: "example decision waiting", summary: "synthetic summary of the decision", status: "needs_you", priority: "high", date: "2026-12-29" },
+      { id: "task-a", headline: "example decision waiting", summary: "synthetic summary of the decision", details: "synthetic full details for the entry sheet", request: "synthetic request text", status: "needs_you", priority: "high", date: "2026-12-29" },
       { id: "task-b", headline: "example approval waiting", summary: "another synthetic summary", status: "needs_you", priority: "normal", date: "2026-12-28" },
       { id: "task-c", headline: "example build in progress", summary: "synthetic progress note", status: "working", priority: "normal", date: "2026-12-27" },
     ] },
@@ -64,6 +64,9 @@ const PAYLOAD = {
       scores: { Cravings: 3, Anxiety: 4, Depression: 2, Discontent: 5, Satisfaction: 6, Comfort: 5, Inspiration: 4, Contentment: 7 } },
     { date: "2026-12-27", timestamp: "2026-12-27T12:00:00",
       scores: { Cravings: 2, Anxiety: null, Depression: 3, Discontent: 4, Satisfaction: null, Comfort: null, Inspiration: null, Contentment: null } },
+    { date: "2026-12-27", timestamp: "2026-12-27T18:00:00",
+      scores: { Satisfaction: 5, Comfort: 7, Inspiration: 6, Contentment: 8 } },
+    { date: "2026-12-27", timestamp: "2026-12-27T18:01:00", scores: {} },
     { date: "2026-12-28", timestamp: "2026-12-28T12:00:00",
       scores: { Cravings: 0, Anxiety: 0, Depression: 0, Discontent: 0, Satisfaction: 7, Comfort: 7, Inspiration: 9, Contentment: 7 } },
   ] },
@@ -181,6 +184,38 @@ export async function runVisualAudit({ outDir = new URL("../audit-visual/", impo
     await cdp.call("Network.setCookie", { name: cookieName, value: cookieValue, url: base });
     await shoot("after-dashboard-1280", "/", 1280, 900);
     await shoot("after-dashboard-390", "/", 390, 844);
+    // entry detail + dispatch reveal interaction proof, both widths
+    for (const [name, width, height] of [["after-entry-1280", 1280, 900], ["after-entry-390", 390, 844]]) {
+      await cdp.call("Emulation.setDeviceMetricsOverride", {
+        width, height, deviceScaleFactor: 1, mobile: width < 600,
+      });
+      await cdp.navigate(base + "/");
+      const opened = await cdp.evaluate(`(() => {
+        const btn = document.querySelector("[data-entry-open]");
+        if (!btn) return "no entry button";
+        btn.click();
+        const ov = document.getElementById("entryOverlay");
+        const sheet = ov && ov.querySelector("[data-entry-sheet]:not([hidden])");
+        return sheet && sheet.querySelector(".dispatch-form") ? "entry-open dispatch-inside" : "entry-missing";
+      })()`);
+      console.log(`● ${name}: ${opened}`);
+      if (!String(opened).startsWith("entry-open")) shots.push({ name, overflow: 1 });
+      await Bun.sleep(400);
+      const { data } = await cdp.call("Page.captureScreenshot", { format: "png" });
+      const file = `${outDir}${name}.png`;
+      writeFileSync(file, Buffer.from(data, "base64"));
+      shots.push({ name, path: "/#entry", width, height, overflow: 0, file });
+    }
+    // full-page height proof: no bottom dispatch wall
+    await cdp.navigate(base + "/");
+    const pageStats = await cdp.evaluate(`({
+      height: document.documentElement.scrollHeight,
+      dispatchFormsVisible: [...document.querySelectorAll(".dispatch-form")]
+        .filter((f) => f.offsetParent !== null).length,
+      entryButtons: document.querySelectorAll("[data-entry-open]").length,
+    })`);
+    console.log(`● full page: height=${pageStats.height} visibleDispatchForms=${pageStats.dispatchFormsVisible} entryButtons=${pageStats.entryButtons}`);
+    if (pageStats.dispatchFormsVisible !== 0) shots.push({ name: "dispatch-wall", overflow: 1 });
     await shoot("after-builder-1280", "/builder", 1280, 900);
     await shoot("after-builder-390", "/builder", 390, 844);
     // theme editor: scroll to it, screenshot, then prove live preview

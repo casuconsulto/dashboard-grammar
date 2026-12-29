@@ -23,14 +23,14 @@ import { globalRegistry } from "./registry.js";
 import { provisionInstance } from "./store.js";
 
 export const OZ_AXES = [
-  { key: "cravings", label: "craving", glyph: "💉", polarity: "neg" },
-  { key: "anxiety", label: "anxiety", glyph: "😬", polarity: "neg" },
-  { key: "depression", label: "depression", glyph: "😔", polarity: "neg" },
-  { key: "discontent", label: "discontent", glyph: "⏭️", polarity: "neg" },
-  { key: "satisfaction", label: "satisfaction", glyph: "😌", polarity: "pos" },
-  { key: "comfort", label: "comfort", glyph: "🫠", polarity: "pos" },
-  { key: "inspiration", label: "inspiration", glyph: "✨", polarity: "pos" },
-  { key: "contentment", label: "contentment", glyph: "▶️", polarity: "pos" },
+  { key: "cravings", color: "#41ff70", label: "craving", glyph: "💉", polarity: "neg" },
+  { key: "anxiety", color: "#ffb000", label: "anxiety", glyph: "😬", polarity: "neg" },
+  { key: "depression", color: "#ff2e88", label: "depression", glyph: "😔", polarity: "neg" },
+  { key: "discontent", color: "#00e5ff", label: "discontent", glyph: "⏭️", polarity: "neg" },
+  { key: "satisfaction", color: "#a4e8b0", label: "satisfaction", glyph: "😌", polarity: "pos" },
+  { key: "comfort", color: "#ffd08a", label: "comfort", glyph: "🫠", polarity: "pos" },
+  { key: "inspiration", color: "#ffa4c8", label: "inspiration", glyph: "✨", polarity: "pos" },
+  { key: "contentment", color: "#93e2f0", label: "contentment", glyph: "▶️", polarity: "pos" },
 ];
 
 export function ozProdDoc() {
