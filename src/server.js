@@ -38,7 +38,10 @@
 // expired tokens are refused on rest + mcp and the refusal is audited.
 
 import { existsSync, readFileSync, readdirSync } from "node:fs";
-import { Store, provisionInstance, audit, isTokenExpired, resolveTokenExpiry } from "./store.js";
+import {
+  Store, provisionInstance, audit, isTokenExpired, resolveTokenExpiry,
+  ensureRevisions, commitRevision, currentRevision, docHash, REVISION_RETENTION,
+} from "./store.js";
 import {
   makePasscodeVerifier,
   verifyPasscode,
@@ -52,16 +55,20 @@ import {
   randomBytes,
   b64encode,
 } from "./crypto.js";
-import { handleMcp } from "./mcp.js";
 import {
-  PROVIDERS, listProviders, providerForBinding, providerState,
+  handleMcp, teachingError, structuredError, summarizeArgs, VERSIONS,
+  isMutatingTool,
+} from "./mcp.js";
+import {
+  PROVIDERS, CONTENT_TYPES, listProviders, providerForBinding, providerState,
   resolveBindings, scrubPublic, validateBindings,
 } from "./providers.js";
 import { hydrateOverlay, normalizeOverlay, validateOverlayEntry } from "./overlay.js";
 import {
-  resolveTheme, themePageCss, themeFragmentCss, themeEditorCatalogue,
+  resolveTheme, validateThemeDefinition, resolvedTokenValues,
+  themePageCss, themeFragmentCss, themeEditorCatalogue,
   selectorHeadHtml, selectorSheetHtml, selectorScript, petHtml,
-  BUILTIN_THEMES,
+  BUILTIN_THEMES, BASE_TOKENS, PRIMITIVE_TYPES, COMPONENT_SLOTS,
 } from "./theme.js";
 import {
   PASSKEY_ALGS,
@@ -118,6 +125,39 @@ client-side (contentCipher) using the agent copy of the instance key.
 ## wiring
 units come from the component catalogue. bindings and settings are
 declarative data only. templates can be applied, saved, exported, imported.
+
+## mcp
+initialize carries the mental map (instance/unit/component/provider/theme,
+token classes, encryption boundary) + grammarVersion/themeVersion/
+toolsetVersion. describe {} is the class-filtered tool index, describe
+{tool} teaches one tool. mutating wiring tools accept dryRun:true
+(validate + diff + warnings + resulting revision/hash + preview, applies
+nothing). every applied mutation bumps the doc revision; list_revisions +
+rollback (retention 50, doc+overlay only) make mistakes cheap. errors are
+structured {code, message, path?, hint, docsRef?}; follow the hint.
+list_audit shows own-instance calls incl. refusals and dry-runs, args as
+ids/paths only.
+
+## theme
+shell.theme is a built-in (default|hub) or a versioned definition with
+tenant-namespaced custom tokens/types. theme tools: get_theme, set_theme,
+list_theme_tokens, define_token_type, set_token, remove_token,
+set_component_binding, export_theme, import_theme, preview_theme. unknown
+token/type fails loud or resolves via declared fallback with a warning;
+injection (url(), braces, semicolons, markup) is rejected per type.
+
+## error catalog
+unknown-component, unknown-shape, grammar-version-unsupported,
+theme-version-unsupported, validation-failed, wiring-source-unknown,
+provider-not-ready, unknown-provider, unknown-unit, unknown-pane,
+unknown-template, overlay-conflict, overlay-in-use,
+unknown-overlay-component, theme-validation-failed, unknown-theme,
+unknown-token, unknown-token-type, unknown-component-slot,
+theme-value-invalid, token-scope-refused, token-expired, token-revoked,
+cross-tenant-refused, key-required, decrypt-failed, import-rejected,
+task-not-found, revision-not-found, unknown-tool, unknown-method,
+invalid-request, invalid-argument, feed-unreachable, audit-unavailable,
+internal-error. each error's hint states the fix in one line.
 
 ## public view
 /view/<instanceId> is off unless the tenant opts in. it never decrypts.
@@ -429,7 +469,13 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
     return actor.kind === "session" ? "session" : `token:${actor.tokenClass}`;
   }
 
+  // dry-run suppression: while a mutating op runs as a dry-run, its
+  // internal record() calls must neither audit a phantom success nor save
+  // the candidate state. wiring/theme ops are synchronous, so this window
+  // never spans an await another request could interleave with.
+  let suppressRecord = false;
   function record(actor, action, detail = {}) {
+    if (suppressRecord) return;
     audit(actor.instance, actorName(actor), action, detail);
     store.save();
   }
@@ -551,14 +597,20 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
   // ----- wiring ops (shared by rest + mcp) -----
 
   function setDoc(actor, doc, action) {
+    ensureDoc(actor);
+    ensureRevisions(actor.instance, actorName(actor));
     const check = validateDoc(core, doc, actor.instance);
     if (!check.ok) throw new Error(`invalid grammar doc: ${check.errors.join("; ")}`);
     // provider binding validation: add_unit/set_binding/import all land
     // here; a binding whose provider is not ready fails loud naming the
     // provider + state (degraded is allowed, renders stale-marked).
     validateBindings(actor.instance, doc, env);
+    const beforeHash = docHash(actor.instance.grammarDoc, actor.instance.overlay || []);
     actor.instance.grammarDoc = doc;
-    record(actor, action, { unitCount: unitsOf(doc).length });
+    const afterHash = docHash(doc, actor.instance.overlay || []);
+    if (afterHash !== beforeHash) commitRevision(actor.instance, actorName(actor), action);
+    const rev = currentRevision(actor.instance);
+    record(actor, action, { unitCount: unitsOf(doc).length, revision: rev.revision, hash: rev.hash });
     return doc;
   }
 
@@ -569,16 +621,354 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
     return actor.instance.grammarDoc;
   }
 
-  const wiringOps = (actor) => ({
-    list_components: async () => ({ components: catalogueOf(core, actor.instance).components, overlay: actor.instance.overlay || [], corePresent: core.present }),
+  function revisionOf(actor) {
+    ensureDoc(actor);
+    return currentRevision(actor.instance);
+  }
+
+  // ----- dry-run / diff / preview machinery -----
+  // every mutating wiring/theme tool runs through mutate(): snapshot
+  // doc+overlay+savedTemplates+revisions, run the exact same op the
+  // builder/rest path runs, diff before/after, then either keep it
+  // (apply: revision already bumped by setDoc or bumped here for
+  // overlay/rollback) or restore the snapshot untouched (dryRun).
+  // failure restores too: mutations are all-or-nothing.
+
+  function snapshotState(actor) {
+    return {
+      doc: structuredClone(ensureDoc(actor)),
+      overlay: structuredClone(actor.instance.overlay || []),
+      savedTemplates: structuredClone(actor.instance.savedTemplates || []),
+      revisions: structuredClone(actor.instance.revisions || null),
+      auditLength: actor.instance.audit.length,
+    };
+  }
+  function restoreState(actor, snap) {
+    actor.instance.grammarDoc = structuredClone(snap.doc);
+    actor.instance.overlay = structuredClone(snap.overlay);
+    actor.instance.savedTemplates = structuredClone(snap.savedTemplates);
+    actor.instance.revisions = structuredClone(snap.revisions);
+    actor.instance.audit.length = snap.auditLength;
+  }
+  function stateOf(actor) {
+    return {
+      doc: structuredClone(ensureDoc(actor)),
+      overlay: structuredClone(actor.instance.overlay || []),
+      savedTemplates: structuredClone(actor.instance.savedTemplates || []),
+    };
+  }
+
+  function unitMap(doc) {
+    const map = new Map();
+    for (const pane of doc?.panes || []) {
+      (pane.units || []).forEach((unit, index) =>
+        map.set(unit.id, { paneId: pane.id, index, unit }));
+    }
+    return map;
+  }
+  function themeChanges(beforeTheme, afterTheme) {
+    if (JSON.stringify(beforeTheme ?? null) === JSON.stringify(afterTheme ?? null)) return [];
+    const changes = [];
+    let b = null, a = null;
+    try { b = resolveTheme(beforeTheme ?? "default").definition; } catch { /* fall through */ }
+    try { a = resolveTheme(afterTheme ?? "default").definition; } catch { /* fall through */ }
+    if (!b || !a) return ["theme"];
+    for (const key of ["version", "name", "title", "structure"]) {
+      if (JSON.stringify(b[key] ?? null) !== JSON.stringify(a[key] ?? null)) changes.push(key);
+    }
+    for (const section of ["tokens", "tokenTypes"]) {
+      const keys = new Set([...Object.keys(b[section] || {}), ...Object.keys(a[section] || {})]);
+      for (const key of [...keys].sort()) {
+        if (JSON.stringify(b[section]?.[key] ?? null) !== JSON.stringify(a[section]?.[key] ?? null)) {
+          changes.push(`${section}.${key}`);
+        }
+      }
+    }
+    const slots = new Set([...Object.keys(b.components || {}), ...Object.keys(a.components || {})]);
+    for (const slot of [...slots].sort()) {
+      const props = new Set([...Object.keys(b.components?.[slot] || {}), ...Object.keys(a.components?.[slot] || {})]);
+      for (const prop of [...props].sort()) {
+        if (JSON.stringify(b.components?.[slot]?.[prop] ?? null) !==
+            JSON.stringify(a.components?.[slot]?.[prop] ?? null)) {
+          changes.push(`components.${slot}.${prop}`);
+        }
+      }
+    }
+    for (const key of ["typography", "layout", "chrome"]) {
+      if (JSON.stringify(b[key] ?? null) !== JSON.stringify(a[key] ?? null)) changes.push(key);
+    }
+    // wholesale theme switches change every token; collapse long runs
+    const tokenChanges = changes.filter((c) => c.startsWith("tokens."));
+    const collapsed = tokenChanges.length > 8
+      ? [...changes.filter((c) => !c.startsWith("tokens.")), `tokens (${tokenChanges.length} changed)`]
+      : changes;
+    return collapsed.length ? collapsed : ["theme"];
+  }
+  function diffStates(before, after) {
+    const bUnits = unitMap(before.doc);
+    const aUnits = unitMap(after.doc);
+    const unitsAdded = [...aUnits.keys()].filter((id) => !bUnits.has(id));
+    const unitsRemoved = [...bUnits.keys()].filter((id) => !aUnits.has(id));
+    const unitsMoved = [];
+    const bindingChanges = [];
+    const settingsChanges = [];
+    const componentChanges = [];
+    for (const [id, a] of aUnits) {
+      const b = bUnits.get(id);
+      if (!b) continue;
+      if (b.paneId !== a.paneId || b.index !== a.index) {
+        unitsMoved.push({ unitId: id, fromPane: b.paneId, toPane: a.paneId, from: b.index, to: a.index });
+      }
+      if (b.unit.binding !== a.unit.binding) {
+        bindingChanges.push({ unitId: id, from: b.unit.binding ?? null, to: a.unit.binding ?? null });
+      }
+      if (b.unit.component !== a.unit.component) {
+        componentChanges.push({ unitId: id, from: b.unit.component, to: a.unit.component });
+      }
+      const bSettings = b.unit.settings || {};
+      const aSettings = a.unit.settings || {};
+      const keys = [...new Set([...Object.keys(bSettings), ...Object.keys(aSettings)])]
+        .filter((k) => JSON.stringify(bSettings[k] ?? null) !== JSON.stringify(aSettings[k] ?? null))
+        .sort();
+      if (keys.length || b.unit.title !== a.unit.title) {
+        settingsChanges.push({ unitId: id, keys, ...(b.unit.title !== a.unit.title
+          ? { titleFrom: b.unit.title ?? null, titleTo: a.unit.title ?? null } : {}) });
+      }
+    }
+    const bPanes = new Set((before.doc.panes || []).map((p) => p.id));
+    const aPanes = new Set((after.doc.panes || []).map((p) => p.id));
+    const bOverlay = new Set((before.overlay || []).map((o) => o.id));
+    const aOverlay = new Set((after.overlay || []).map((o) => o.id));
+    const bTemplates = new Set((before.savedTemplates || []).map((t) => t.id));
+    const templatesAdded = (after.savedTemplates || [])
+      .filter((t) => !bTemplates.has(t.id)).map((t) => ({ id: t.id, name: t.name }));
+    const diff = {
+      unitsAdded, unitsRemoved, unitsMoved, bindingChanges, settingsChanges,
+      componentChanges,
+      panesAdded: [...aPanes].filter((id) => !bPanes.has(id)),
+      panesRemoved: [...bPanes].filter((id) => !aPanes.has(id)),
+      overlayAdded: [...aOverlay].filter((id) => !bOverlay.has(id)),
+      overlayRemoved: [...bOverlay].filter((id) => !aOverlay.has(id)),
+      themeChanges: themeChanges(before.doc.shell?.theme, after.doc.shell?.theme),
+      templatesAdded,
+    };
+    if (before.doc.name !== after.doc.name || before.doc.title !== after.doc.title) {
+      diff.docChanges = { nameFrom: before.doc.name, nameTo: after.doc.name,
+        titleFrom: before.doc.title, titleTo: after.doc.title };
+    }
+    diff.summary = [
+      ...unitsAdded.map((id) => `unit added: ${id}`),
+      ...unitsRemoved.map((id) => `unit removed: ${id}`),
+      ...unitsMoved.map((m) => `unit moved: ${m.unitId} ${m.fromPane}[${m.from}] -> ${m.toPane}[${m.to}]`),
+      ...bindingChanges.map((c) => `binding: ${c.unitId} ${c.from} -> ${c.to}`),
+      ...settingsChanges.map((c) => `settings: ${c.unitId} (${c.keys.join(", ") || "title"})`),
+      ...diff.overlayAdded.map((id) => `overlay added: ${id}`),
+      ...diff.overlayRemoved.map((id) => `overlay removed: ${id}`),
+      ...diff.themeChanges.map((c) => `theme: ${c}`),
+      ...templatesAdded.map((t) => `template saved: ${t.name}`),
+    ];
+    return diff;
+  }
+  function diffIsEmpty(diff) {
+    return !diff.summary.length && !diff.docChanges &&
+      !diff.panesAdded.length && !diff.panesRemoved.length;
+  }
+
+  // preview fragment: render the candidate doc with metadata-only task
+  // rows, so a wiring caller never sees task content in a preview.
+  async function previewFragment(actor, doc, overlay) {
+    const fn = core.render.renderDashboard || core.grammar.renderDashboard;
+    if (typeof fn !== "function") return { error: "renderer unavailable" };
+    try {
+      const fake = { ...actor.instance, grammarDoc: doc, overlay };
+      const metadataTasks = actor.instance.tasks.map((row) => ({
+        id: row.id, status: row.status, priority: row.priority,
+        due: row.due, group: row.group,
+        createdAt: row.createdAt, updatedAt: row.updatedAt, content: null,
+      }));
+      const data = dataByBinding(fake, metadataTasks);
+      const htmlFragment = await fn(structuredClone(doc), data, overlayMap(core, fake));
+      const limit = 20000;
+      return {
+        html: String(htmlFragment).slice(0, limit),
+        truncated: String(htmlFragment).length > limit,
+        note: "rendered with metadata-only task rows; content is never shown to wiring callers",
+      };
+    } catch (err) {
+      return { error: String(err?.message || err) };
+    }
+  }
+
+  async function mutate(actor, toolName, args, fn) {
+    const dryRun = Boolean(args?.dryRun);
+    ensureRevisions(actor.instance, actorName(actor));
+    const before = snapshotState(actor);
+    const beforeRev = currentRevision(actor.instance);
+    let result;
+    try {
+      if (dryRun) suppressRecord = true;
+      result = await fn(args || {});
+    } catch (err) {
+      restoreState(actor, before);
+      if (!dryRun) store.save();
+      throw err;
+    } finally {
+      suppressRecord = false;
+    }
+    const candidate = stateOf(actor);
+    const candidateHash = docHash(candidate.doc, candidate.overlay);
+    const diff = diffStates(
+      { doc: before.doc, overlay: before.overlay, savedTemplates: before.savedTemplates },
+      candidate);
+    const warnings = [...new Set([
+      ...(Array.isArray(result?.warnings) ? result.warnings : []),
+      ...(() => {
+        try { return resolveTheme(candidate.doc.shell?.theme).warnings; }
+        catch { return []; }
+      })(),
+      ...(diffIsEmpty(diff) ? ["no change: the resulting doc is identical to the current one"] : []),
+      ...(dryRun && toolName === "add_unit" && !args?.id
+        ? ["unit id is generated at apply; pass id to pin the same id across dryRun and apply"] : []),
+    ])];
+    const wantPreview = dryRun ? args?.preview !== false : Boolean(args?.preview);
+    const preview = wantPreview
+      ? await previewFragment(actor, candidate.doc, candidate.overlay)
+      : undefined;
+    if (dryRun) {
+      restoreState(actor, before);
+      const changed = candidateHash !== beforeRev.hash || diff.templatesAdded.length > 0;
+      return {
+        ...result, dryRun: true, applied: false,
+        revision: changed ? beforeRev.revision + 1 : beforeRev.revision,
+        resultingRevision: changed ? beforeRev.revision + 1 : beforeRev.revision,
+        hash: candidateHash, resultingHash: candidateHash,
+        currentRevision: beforeRev.revision, currentHash: beforeRev.hash,
+        diff, warnings, ...(preview ? { preview } : {}),
+      };
+    }
+    // overlay/rollback mutations bypass setDoc; bump here when the doc
+    // hash moved and setDoc did not already. rollback always lands as a
+    // new revision, even onto an identical doc.
+    const revNow = currentRevision(actor.instance);
+    if ((candidateHash !== beforeRev.hash && revNow.revision === beforeRev.revision) ||
+        (toolName === "rollback" && revNow.revision === beforeRev.revision)) {
+      commitRevision(actor.instance, actorName(actor), toolName);
+      store.save();
+    }
+    const rev = currentRevision(actor.instance);
+    return {
+      ...result, dryRun: false, applied: true,
+      revision: rev.revision, hash: rev.hash,
+      diff, warnings, ...(preview ? { preview } : {}),
+    };
+  }
+
+  // wrap a raw ops map: mutating tools go through mutate(), reads pass.
+  function wrapOps(actor, raw) {
+    const wrapped = {};
+    for (const [name, fn] of Object.entries(raw)) {
+      wrapped[name] = isMutatingTool(name)
+        ? (args) => mutate(actor, name, args || {}, fn)
+        : fn;
+    }
+    return wrapped;
+  }
+
+  const EXAMPLE_BINDING = {
+    "list-of-records": "tasks:needs-you", count: "counts:open",
+    series: "series:week", record: "record:focus",
+  };
+  const TEMPLATE_PURPOSE = {
+    blank: "empty dashboard: one pane, no units — build from scratch",
+    minimal: "one needs-you task list; the smallest useful dashboard",
+    projects: "project catalogue with active count and needs-you list",
+    sections: "section-shaped starting point: streak, check-ins, grouped lists, projects, digest",
+    today: "today-shaped dashboard: needs-you, open count, and the day's sections",
+  };
+  function unitSummary(doc) {
+    const units = unitsOf(doc);
+    return {
+      unitCount: units.length,
+      panes: (doc?.panes || []).map((p) => ({
+        id: p.id, label: p.label,
+        units: (p.units || []).map((u) => ({ id: u.id, component: u.component, binding: u.binding })),
+      })),
+      components: [...new Set(units.map((u) => u.component))],
+    };
+  }
+  function providerInfo(actor, binding) {
+    const provider = providerForBinding(binding, "authed");
+    if (!provider) return null;
+    const state = providerState(actor.instance, provider.id, env);
+    return { id: provider.id, state: state.state, scope: provider.scope, authClass: provider.authClass };
+  }
+  function enrichUnit(actor, unit) {
+    const contentType = CONTENT_TYPES[unit.binding]
+      ? { id: unit.binding, shape: CONTENT_TYPES[unit.binding].shape, scope: CONTENT_TYPES[unit.binding].scope }
+      : { id: unit.binding, local: true };
+    return { ...unit, contentType, provider: providerInfo(actor, unit.binding) };
+  }
+  function providersForMcp(actor) {
+    return listProviders(actor.instance, env).map((p) => ({
+      ...p,
+      instance: {
+        ...p.instance,
+        // credential ref kind only over mcp; the ref itself stays server-side
+        credentialRef: undefined,
+        credentialRefKind: p.instance.credentialRef?.kind || null,
+      },
+    }));
+  }
+
+  const rawWiringOps = (actor) => ({
+    list_components: async () => ({
+      components: catalogueOf(core, actor.instance).components.map((c) => {
+        const settingsSchema = c.settings || {};
+        const exampleSettings = {};
+        for (const [key, schema] of Object.entries(settingsSchema)) {
+          if (schema && schema.default !== undefined &&
+              ["string", "number", "boolean"].includes(typeof schema.default)) {
+            exampleSettings[key] = schema.default;
+          }
+        }
+        const exampleBinding = EXAMPLE_BINDING[c.dataShape] || "tasks:all";
+        return {
+          ...c,
+          purpose: c.purpose || `${c.id} component`,
+          settingsSchema,
+          exampleBinding,
+          exampleUnit: { componentId: c.id, binding: exampleBinding, settings: exampleSettings },
+        };
+      }),
+      overlay: actor.instance.overlay || [],
+      corePresent: core.present,
+      ...revisionOf(actor),
+    }),
     list_templates: async () => ({
       templates: [
-        ...catalogueOf(core).templates.map(({ id, name }) => ({ id, name, source: "catalogue" })),
-        ...(actor.instance.savedTemplates || []).map((t) => ({ id: t.id, name: t.name, source: "saved" })),
+        ...catalogueOf(core).templates.map(({ id, name, doc }) => ({
+          id, name, source: "catalogue",
+          purpose: TEMPLATE_PURPOSE[id] || `${name} template`,
+          unitSummary: unitSummary(doc),
+        })),
+        ...(actor.instance.savedTemplates || []).map((t) => ({
+          id: t.id, name: t.name, source: "saved",
+          purpose: "saved from this instance's dashboard",
+          unitSummary: unitSummary(t.doc),
+        })),
       ],
       corePresent: core.present,
+      ...revisionOf(actor),
     }),
-    list_units: async () => ({ units: unitsOf(ensureDoc(actor)), panes: ensureDoc(actor).panes.map((p) => ({ id: p.id, label: p.label })) }),
+    list_units: async () => {
+      const doc = ensureDoc(actor);
+      return {
+        units: unitsOf(doc).map((u) => enrichUnit(actor, u)),
+        panes: doc.panes.map((p) => ({ id: p.id, label: p.label, unitIds: (p.units || []).map((u) => u.id) })),
+        ...revisionOf(actor),
+        ...VERSIONS,
+      };
+    },
     add_unit: async (args) => {
       const componentId = args.componentId || args.component || args.type;
       if (!componentId) throw new Error("componentId is required");
@@ -720,10 +1110,10 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
     export_dashboard: async () => {
       const doc = ensureDoc(actor);
       const overlay = structuredClone(actor.instance.overlay || []);
-      if (typeof core.grammar.exportDoc === "function") {
-        return { export: core.grammar.exportDoc(structuredClone(doc), mergedRegistry(core, actor.instance) || undefined), overlay };
-      }
-      return { export: JSON.stringify(doc, null, 2), overlay };
+      const exported = typeof core.grammar.exportDoc === "function"
+        ? core.grammar.exportDoc(structuredClone(doc), mergedRegistry(core, actor.instance) || undefined)
+        : JSON.stringify(doc, null, 2);
+      return { export: exported, overlay, ...VERSIONS, ...revisionOf(actor) };
     },
     import_dashboard: async (args) => {
       // accepts {doc|text|export, overlay?} or an exported bundle
@@ -731,6 +1121,17 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
       // doc validate together before either is stored.
       let raw = args.text ?? args.doc ?? args.export;
       let overlayInput = args.overlay;
+      // version gate: an export bundle naming a newer grammar/theme major
+      // fails loud naming both versions, never a silent partial import.
+      const bundle = (raw && typeof raw === "object" && !raw.panes) ? raw : args;
+      if (Number(bundle.grammarVersion) > VERSIONS.grammarVersion) {
+        throw teachingError("grammar-version-unsupported",
+          `import carries grammarVersion ${bundle.grammarVersion}; this instance speaks grammar version ${VERSIONS.grammarVersion}`);
+      }
+      if (Number(bundle.themeVersion) > VERSIONS.themeVersion) {
+        throw teachingError("theme-version-unsupported",
+          `import carries themeVersion ${bundle.themeVersion}; this instance speaks theme version ${VERSIONS.themeVersion}`);
+      }
       if (raw && typeof raw === "object" && !raw.panes && (raw.doc || raw.export)) {
         overlayInput = overlayInput ?? raw.overlay;
         raw = raw.doc ?? raw.export;
@@ -754,7 +1155,7 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
         throw err;
       }
     },
-    list_overlay: async () => ({ overlay: actor.instance.overlay || [] }),
+    list_overlay: async () => ({ overlay: actor.instance.overlay || [], ...revisionOf(actor) }),
     add_overlay_component: async (args) => {
       const entry = validateOverlayEntry(args.component || args, actor.instance.username, registryMap(core));
       const existing = (actor.instance.overlay || []).find((o) => o.id === entry.id);
@@ -775,12 +1176,80 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
       record(actor, "overlay.remove", { componentId: target });
       return { overlay: actor.instance.overlay };
     },
+    describe_provider: async (args) => {
+      const providerId = args.providerId || args.id;
+      if (!providerId) throw new Error("providerId is required");
+      const provider = PROVIDERS[providerId];
+      if (!provider) throw new Error(`unknown provider "${providerId}"`);
+      const state = providerState(actor.instance, providerId, env);
+      const produces = provider.produces.map((binding) => CONTENT_TYPES[binding]
+        ? { binding, shape: CONTENT_TYPES[binding].shape, scope: CONTENT_TYPES[binding].scope, fields: CONTENT_TYPES[binding].fields }
+        : { binding, pattern: true, note: "local binding family; group is the suffix, e.g. tasks:needs-you" });
+      const setup = state.state === "ready"
+        ? "ready: units may bind to its content types"
+        : state.state === "degraded"
+          ? "degraded: bindings allowed, data renders stale-marked; tenant checks the provider in the builder (providers)"
+          : `tenant sets up provider "${providerId}" in the builder (providers) with a credential ref (server-env/oauth/vault/passkey ceremony); no tool accepts usernames, passwords, or raw secrets`;
+      return {
+        provider: {
+          id: provider.id, produces, paramsSchema: provider.paramsSchema,
+          authClass: provider.authClass, scope: provider.scope,
+          ttlMs: provider.ttlMs, failure: provider.failure,
+          provenance: provider.provenance, setup,
+          instance: {
+            state: state.state,
+            credentialRefKind: state.credentialRef?.kind || null,
+            consentScope: state.consentScope,
+            health: state.health,
+            cacheWatermark: state.cacheWatermark,
+          },
+        },
+      };
+    },
+    list_revisions: async (args = {}) => {
+      ensureRevisions(actor.instance, actorName(actor));
+      const history = [...actor.instance.revisions.history].reverse();
+      const limit = Math.min(Math.max(Number(args.limit) || 50, 1), REVISION_RETENTION);
+      const offset = Math.max(Number(args.offset) || 0, 0);
+      return {
+        revisions: history.slice(offset, offset + limit).map((r) => ({
+          revision: r.revision, hash: r.hash, at: r.at, actor: r.actor,
+          action: r.action, unitCount: unitsOf(r.doc).length,
+        })),
+        currentRevision: actor.instance.revisions.current,
+        currentHash: actor.instance.revisions.hash,
+        retention: REVISION_RETENTION,
+        total: history.length,
+        nextOffset: offset + limit < history.length ? offset + limit : null,
+      };
+    },
+    rollback: async (args) => {
+      const target = Number(args.revision);
+      if (!Number.isInteger(target)) throw new Error("revision (integer) is required");
+      ensureRevisions(actor.instance, actorName(actor));
+      const entry = actor.instance.revisions.history.find((r) => r.revision === target);
+      if (!entry) {
+        throw teachingError("revision-not-found",
+          `no such revision: ${target} (retention is the last ${REVISION_RETENTION}; current is ${actor.instance.revisions.current})`);
+      }
+      // doc+overlay only: tasks, tokens, and keys are never touched.
+      actor.instance.grammarDoc = structuredClone(entry.doc);
+      actor.instance.overlay = structuredClone(entry.overlay || []);
+      record(actor, "dashboard.rollback", { rolledBackTo: target, hash: entry.hash });
+      return {
+        rolledBackTo: target,
+        units: unitsOf(actor.instance.grammarDoc),
+        overlay: actor.instance.overlay,
+      };
+    },
   });
 
+  const wiringOps = (actor) => wrapOps(actor, rawWiringOps(actor));
 
-  // theme ops (rest only in this slice; mcp theme tools are specced
-  // and deferred until the visual editor is competent — agents use
-  // export/import + this wiring api meanwhile).
+
+  // theme ops: one implementation for builder editor (rest) and mcp theme
+  // tools — same validation (src/theme.js), same warnings, same errors.
+  // mutating theme tools run through mutate() like every wiring tool.
   function themePayload(actor) {
     const doc = ensureDoc(actor);
     const { definition, warnings, builtin } = resolveTheme(doc.shell?.theme);
@@ -792,31 +1261,238 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
       builtins: BUILTIN_THEMES,
     };
   }
-  function setTheme(actor, input) {
-    const raw = input?.theme ?? input?.definition ?? input?.name;
-    if (raw === undefined) throw new Error("theme (built-in name or definition object) is required");
-    const { definition, warnings, builtin } = resolveTheme(raw);
-    const doc = structuredClone(ensureDoc(actor));
-    // built-ins store as the name; custom definitions store
-    // normalized, so export/import carries exactly what renders.
-    doc.shell = { ...(doc.shell || {}), theme: builtin || definition };
-    setDoc(actor, doc, "theme.set");
-    record(actor, "theme.set.detail", {
-      name: definition.name, structure: definition.structure, builtin,
-    });
-    return { ...themePayload(actor), warnings };
+  function currentTheme(actor) {
+    const doc = ensureDoc(actor);
+    return { stored: doc.shell?.theme ?? "default", ...resolveTheme(doc.shell?.theme) };
   }
-  function previewTheme(input) {
-    const raw = input?.theme ?? input?.definition ?? input?.name;
-    if (raw === undefined) throw new Error("theme (built-in name or definition object) is required");
-    const { definition, warnings, builtin } = resolveTheme(raw);
-    // preview shows the definition's own token values even when the
-    // catalogue selector would override them on the dashboard.
-    const forCss = structuredClone(definition);
-    forCss.chrome = { ...(forCss.chrome || {}), selector: false };
-    const css = themeFragmentCss(forCss, "#theme-preview .dg") + "\n" +
-      themePageCss(forCss, `body.theme-${definition.structure}`);
-    return { definition, warnings, builtin, css };
+  // editing one token/type/binding materializes the current definition;
+  // a built-in becomes the tenant's own named look rather than silently
+  // forking "default".
+  function materializeTheme(actor) {
+    const { definition, builtin } = currentTheme(actor);
+    const draft = structuredClone(definition);
+    const warnings = [];
+    if (builtin) {
+      const name = `${actor.instance.username.toLowerCase()}-look`;
+      warnings.push(`materialized built-in theme "${builtin}" as custom theme "${name}" for this edit`);
+      draft.name = name;
+      draft.title = `${actor.instance.username} look`;
+    }
+    return { draft, warnings };
+  }
+  function applyThemeDraft(actor, draft, action, extraWarnings = []) {
+    const { definition, warnings } = validateThemeDefinition(draft);
+    const doc = structuredClone(ensureDoc(actor));
+    doc.shell = { ...(doc.shell || {}), theme: definition };
+    setDoc(actor, doc, action);
+    return {
+      theme: definition, definition, builtin: null,
+      warnings: [...extraWarnings, ...warnings],
+    };
+  }
+  function requireOwnNamespace(actor, name, kind) {
+    const owner = actor.instance.username.toLowerCase();
+    if (typeof name !== "string" || !name.includes(":")) return; // base/primitive: validation teaches
+    if (!name.startsWith(owner + ":")) {
+      throw teachingError(kind === "type" ? "theme-validation-failed" : "unknown-token",
+        `${kind} "${name}" is not in this tenant's namespace ("${owner}:…") — custom tokens/types live in your own namespace, e.g. "${owner}:${name.split(":")[1] || "glow"}"`,
+        { path: kind === "type" ? `theme.tokenTypes.${name}` : `theme.tokens.${name}` });
+    }
+  }
+
+  const rawThemeOps = (actor) => ({
+    get_theme: async () => {
+      const { stored, definition, warnings, builtin } = currentTheme(actor);
+      return { theme: stored, definition, warnings, builtin, ...VERSIONS, ...revisionOf(actor) };
+    },
+    set_theme: async (input) => {
+      const raw = input?.theme ?? input?.definition ?? input?.name;
+      if (raw === undefined) throw new Error("theme (built-in name or definition object) is required");
+      const { definition, warnings, builtin } = resolveTheme(raw);
+      const doc = structuredClone(ensureDoc(actor));
+      // built-ins store as the name; custom definitions store
+      // normalized, so export/import carries exactly what renders.
+      doc.shell = { ...(doc.shell || {}), theme: builtin || definition };
+      setDoc(actor, doc, "theme.set");
+      record(actor, "theme.set.detail", {
+        name: definition.name, structure: definition.structure, builtin,
+      });
+      return { theme: builtin || definition, definition, warnings, builtin };
+    },
+    list_theme_tokens: async () => {
+      const { definition, warnings, builtin } = currentTheme(actor);
+      const resolved = resolvedTokenValues(definition);
+      const tokens = [];
+      for (const [name, spec] of Object.entries(BASE_TOKENS)) {
+        const entry = definition.tokens?.[name];
+        tokens.push({
+          name, type: entry?.type || spec.type,
+          value: resolved[name],
+          ...(entry?.ref ? { ref: entry.ref } : {}),
+          source: entry ? "override" : "base",
+          description: spec.description,
+        });
+      }
+      for (const [name, entry] of Object.entries(definition.tokens || {})) {
+        if (Object.prototype.hasOwnProperty.call(BASE_TOKENS, name)) continue;
+        tokens.push({
+          name, type: entry.type, value: resolved[name],
+          ...(entry.ref ? { ref: entry.ref } : {}),
+          ...(entry.fallback !== undefined ? { fallback: entry.fallback } : {}),
+          source: "custom",
+          ...(entry.description ? { description: entry.description } : {}),
+        });
+      }
+      return {
+        themeName: definition.name, structure: definition.structure, builtin,
+        tokens,
+        tokenTypes: definition.tokenTypes || {},
+        primitiveTypes: PRIMITIVE_TYPES,
+        componentSlots: Object.fromEntries(Object.entries(COMPONENT_SLOTS).map(
+          ([slot, spec]) => [slot, { label: spec.label, properties: spec.properties }])),
+        components: definition.components || {},
+        warnings, ...VERSIONS, ...revisionOf(actor),
+      };
+    },
+    define_token_type: async (args) => {
+      const name = args.name;
+      if (!name) throw new Error("name is required (namespaced, e.g. \"<username>:soft-shadow\")");
+      requireOwnNamespace(actor, name, "type");
+      const def = args.definition || {
+        valueType: args.valueType,
+        ...(args.values !== undefined ? { values: args.values } : {}),
+        ...(args.min !== undefined ? { min: args.min } : {}),
+        ...(args.max !== undefined ? { max: args.max } : {}),
+        ...(args.default !== undefined ? { default: args.default } : {}),
+        ...(args.fallback !== undefined ? { fallback: args.fallback } : {}),
+        ...(args.description !== undefined ? { description: args.description } : {}),
+      };
+      const { draft, warnings } = materializeTheme(actor);
+      draft.tokenTypes = { ...(draft.tokenTypes || {}), [name]: def };
+      const result = applyThemeDraft(actor, draft, "theme.define_token_type", warnings);
+      return { ...result, tokenType: { name, definition: result.definition.tokenTypes[name] } };
+    },
+    set_token: async (args) => {
+      const name = args.name || args.token?.name;
+      if (!name) throw new Error("name is required (base token or \"<username>:<name>\")");
+      requireOwnNamespace(actor, name, "token");
+      const entry = args.token && typeof args.token === "object" && (args.token.type || args.token.value !== undefined)
+        ? { type: args.token.type, value: args.token.value, ref: args.token.ref, fallback: args.token.fallback, description: args.token.description }
+        : {
+            type: args.type || BASE_TOKENS[name]?.type,
+            value: args.value, ref: args.ref,
+            fallback: args.fallback, description: args.description,
+          };
+      for (const key of Object.keys(entry)) if (entry[key] === undefined) delete entry[key];
+      if (!entry.type) {
+        throw teachingError("unknown-token",
+          `custom token "${name}" needs a type — a primitive (${PRIMITIVE_TYPES.join(", ")}) or a type you declared with define_token_type`,
+          { path: `theme.tokens.${name}.type` });
+      }
+      const { draft, warnings } = materializeTheme(actor);
+      draft.tokens = { ...(draft.tokens || {}), [name]: entry };
+      const result = applyThemeDraft(actor, draft, "theme.set_token", warnings);
+      return { ...result, token: { name, ...result.definition.tokens[name] } };
+    },
+    remove_token: async (args) => {
+      const name = args.name;
+      if (!name) throw new Error("name is required");
+      const { definition } = currentTheme(actor);
+      if (!definition.tokens?.[name]) {
+        throw teachingError("unknown-token",
+          `token "${name}" is not set in this theme definition${BASE_TOKENS[name] ? " (it is a base token at its default; nothing to remove)" : ""} — call list_theme_tokens`,
+          { path: `theme.tokens.${name}` });
+      }
+      const { draft, warnings } = materializeTheme(actor);
+      delete draft.tokens[name];
+      const result = applyThemeDraft(actor, draft, "theme.remove_token", warnings);
+      return { ...result, removed: name };
+    },
+    set_component_binding: async (args) => {
+      const slot = args.slot || args.component;
+      const property = args.property;
+      if (!slot) throw new Error("slot is required (see list_theme_tokens componentSlots)");
+      if (!property) throw new Error("property is required");
+      if (!COMPONENT_SLOTS[slot]) {
+        throw teachingError("unknown-component-slot",
+          `unknown component slot "${slot}" — slots are: ${Object.keys(COMPONENT_SLOTS).join(", ")}`,
+          { path: `theme.components.${slot}` });
+      }
+      if (!COMPONENT_SLOTS[slot].properties[property]) {
+        throw teachingError("unknown-component-slot",
+          `slot "${slot}" has no styleable property "${property}" — its properties are: ${Object.keys(COMPONENT_SLOTS[slot].properties).join(", ")}`,
+          { path: `theme.components.${slot}.${property}` });
+      }
+      const binding = args.binding !== undefined ? args.binding
+        : args.token !== undefined
+          ? (args.fallback !== undefined ? { token: args.token, fallback: args.fallback } : args.token)
+          : args.value !== undefined
+            ? (args.fallback !== undefined ? { value: args.value, fallback: args.fallback } : { value: args.value })
+            : undefined;
+      if (binding === undefined) throw new Error("token, value, or binding is required");
+      const { draft, warnings } = materializeTheme(actor);
+      draft.components = { ...(draft.components || {}) };
+      draft.components[slot] = { ...(draft.components[slot] || {}), [property]: binding };
+      const result = applyThemeDraft(actor, draft, "theme.set_component_binding", warnings);
+      return { ...result, binding: { slot, property, value: result.definition.components[slot][property] } };
+    },
+    export_theme: async () => {
+      const { stored, definition, warnings, builtin } = currentTheme(actor);
+      return {
+        theme: stored, definition, builtin, warnings,
+        text: JSON.stringify(definition, null, 2) + "\n",
+        ...VERSIONS, ...revisionOf(actor),
+      };
+    },
+    import_theme: async (args) => {
+      let raw = args.theme ?? args.definition ?? args.text;
+      if (raw === undefined || raw === null) throw new Error("theme definition (object or json text) is required");
+      if (typeof raw === "string" && raw.trim().startsWith("{")) {
+        try { raw = JSON.parse(raw); }
+        catch (err) {
+          throw teachingError("invalid-argument",
+            `theme text is not valid json (${err.message}) — export with export_theme and import that text unchanged`);
+        }
+      }
+      if (raw && typeof raw === "object" && Number(raw.version) > VERSIONS.themeVersion) {
+        throw teachingError("theme-version-unsupported",
+          `import carries theme version ${raw.version}; this instance speaks theme version ${VERSIONS.themeVersion}`,
+          { path: "theme.version" });
+      }
+      const { definition, warnings, builtin } = resolveTheme(raw);
+      const doc = structuredClone(ensureDoc(actor));
+      doc.shell = { ...(doc.shell || {}), theme: builtin || definition };
+      setDoc(actor, doc, "theme.import");
+      return { theme: builtin || definition, definition, warnings, builtin };
+    },
+    preview_theme: async (input = {}) => {
+      const raw = input?.theme ?? input?.definition ?? input?.name ??
+        ensureDoc(actor).shell?.theme ?? "default";
+      const { definition, warnings, builtin } = resolveTheme(raw);
+      // preview shows the definition's own token values even when the
+      // catalogue selector would override them on the dashboard.
+      const forCss = structuredClone(definition);
+      forCss.chrome = { ...(forCss.chrome || {}), selector: false };
+      const css = themeFragmentCss(forCss, "#theme-preview .dg") + "\n" +
+        themePageCss(forCss, `body.theme-${definition.structure}`);
+      return { definition, warnings, builtin, css, preview: { css } };
+    },
+  });
+
+  const themeOps = (actor) => wrapOps(actor, rawThemeOps(actor));
+
+  // rest compat: builder editor save/preview keep their payload shapes.
+  async function setTheme(actor, input) {
+    const result = await themeOps(actor).set_theme(input || {});
+    if (input?.dryRun) return result;
+    return {
+      ...themePayload(actor),
+      warnings: result.warnings,
+      revision: result.revision, hash: result.hash, diff: result.diff,
+    };
+  }
+  function previewTheme(actor, input) {
+    return rawThemeOps(actor).preview_theme(input || {});
   }
 
   function diagnostics(actor) {
@@ -849,17 +1525,33 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
       auditCount: instance.audit.length,
       grammarCorePresent: core.present,
       actor: actorName(actor),
+      ...VERSIONS,
+      ...(instance.grammarDoc ? revisionOf(actor) : { revision: 0, hash: null }),
+      units: unitsOf(instance.grammarDoc).map((u) => ({
+        id: u.id, component: u.component, paneId: u.paneId, binding: u.binding,
+        provider: providerInfo(actor, u.binding),
+      })),
+      tokenScopes: {
+        wiring: instance.tokens.filter((t) => t.class === "wiring" && !t.revokedAt && !isTokenExpired(t)).length,
+        task: instance.tokens.filter((t) => t.class === "task" && !t.revokedAt && !isTokenExpired(t)).length,
+      },
+      lastValidationErrors: instance.audit
+        .filter((a) => a.action === "mcp.call" && a.detail?.resultCode && a.detail.resultCode !== "ok")
+        .slice(-5)
+        .map((a) => ({ ts: a.ts, tool: a.detail.tool, code: a.detail.resultCode })),
     };
   }
 
   function mcpOps(actor) {
     return {
       ...wiringOps(actor),
+      ...themeOps(actor),
       task_create: (args) => createTask(actor, args),
       task_list: () => listTasks(actor).then((tasks) => ({ tasks })),
       task_update: (args) => updateTask(actor, args.id, args),
       task_filter: (args) => listTasks(actor, args).then((tasks) => ({ tasks })),
       docs_search: async ({ query }) => {
+        if (!query) throw new Error("query is required");
         const { source, text } = readDocs();
         const needle = String(query || "").toLowerCase();
         const hits = text.split("\n")
@@ -873,8 +1565,20 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
         return { source, text: text.slice(0, 20000) };
       },
       diagnostics: async () => diagnostics(actor),
-      list_providers: async () => ({ providers: listProviders(actor.instance, env) }),
+      list_providers: async () => ({ providers: providersForMcp(actor) }),
+      list_audit: async (args = {}) => {
+        const limit = Math.min(Math.max(Number(args.limit) || 50, 1), 200);
+        const offset = Math.max(Number(args.offset) || 0, 0);
+        const all = [...actor.instance.audit].reverse(); // newest first
+        return {
+          audit: all.slice(offset, offset + limit),
+          total: all.length, limit, offset,
+          nextOffset: offset + limit < all.length ? offset + limit : null,
+          note: "this list_audit call itself is appended after it returns; the next call shows it",
+        };
+      },
       support_propose: async ({ title, body }) => {
+        if (!title || !body) throw new Error("title and body are required");
         const instance = actor.instance;
         instance.supportProposals = instance.supportProposals || [];
         const proposal = { id: `prop-${instance.supportProposals.length + 1}`, title: String(title || ""), body: String(body || ""), by: actorName(actor), at: new Date().toISOString(), state: "candidate" };
@@ -2599,7 +3303,8 @@ ${hub ? selectorScript({ readonly: true }) : ""}
 
     try {
       if (path === "/healthz" && method === "GET") {
-        return json({ ok: true, service: "dashboard-grammar", version: "1.0.0",
+        return json({ ok: true, service: "dashboard-grammar", version: VERSIONS.toolsetVersion,
+          ...VERSIONS,
           grammarCorePresent: core.present, instances: store.listInstances().length });
       }
       if (path === "/.deploy-token" && method === "GET") {
@@ -2924,12 +3629,47 @@ ${hub ? selectorScript({ readonly: true }) : ""}
         const denied = guard(actor, { classes: ["task", "wiring"], namedInstanceId });
         if (denied) return denied;
         const body = await readBody(req);
+        // every tools/call appends one mcp.call audit entry: token id/class,
+        // tool, args summary (ids/paths, never content/secrets), dry-run
+        // marked, revision before/after, result code. success, refusal,
+        // and dry-run alike.
+        const revisionBefore = actor.instance.grammarDoc
+          ? revisionOf(actor) : { revision: 0, hash: null };
+        const auditCall = ({ tool, args, dryRun, resultCode, result }) => {
+          const after = actor.instance.grammarDoc
+            ? revisionOf(actor) : { revision: 0, hash: null };
+          audit(actor.instance, actorName(actor), "mcp.call", {
+            tool,
+            tokenId: actor.kind === "token" ? actor.token.id : null,
+            tokenClass: actor.kind === "session" ? "session" : actor.tokenClass,
+            argsSummary: summarizeArgs(tool, args || {}),
+            dryRun: Boolean(dryRun),
+            resultCode,
+            revisionBefore: revisionBefore.revision,
+            revisionAfter: after.revision,
+            hashBefore: revisionBefore.hash,
+            hashAfter: after.hash,
+            ...(dryRun && result ? {
+              resultingRevision: result.resultingRevision ?? result.revision,
+              resultingHash: result.resultingHash ?? result.hash,
+            } : {}),
+          });
+          store.save();
+        };
         if (body?.params?.arguments?.instanceId && body.params.arguments.instanceId !== actor.instance.id) {
-          return json({ jsonrpc: "2.0", id: body.id ?? null, error: { code: -32001, message: "cross-tenant access refused" } }, 403);
+          const structured = structuredError(teachingError("cross-tenant-refused",
+            "cross-tenant access refused: this token is scoped to one instance"));
+          if (body.method === "tools/call") {
+            auditCall({ tool: body.params?.name, args: body.params?.arguments || {},
+              dryRun: Boolean(body.params?.arguments?.dryRun), resultCode: structured.code });
+          }
+          return json({ jsonrpc: "2.0", id: body.id ?? null,
+            error: { code: -32001, message: structured.message, data: structured } }, 403);
         }
         const response = await handleMcp(body, {
           tokenClass: actor.kind === "session" ? "session" : actor.tokenClass,
           ops: mcpOps(actor),
+          auditCall,
         });
         // token class filtering is the boundary for token callers; a logged-in
         // session (the tenant themselves) may call either class of tool.
@@ -3053,7 +3793,8 @@ ${hub ? selectorScript({ readonly: true }) : ""}
         const body = await readBody(req);
         const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId });
         if (denied) return denied;
-        return json({ doc: setDoc(actor, body.doc ?? body, "dashboard.put") });
+        const doc = setDoc(actor, body.doc ?? body, "dashboard.put");
+        return json({ doc, ...revisionOf(actor) });
       }
 
       if (path === "/api/theme" && method === "GET") {
@@ -3065,13 +3806,13 @@ ${hub ? selectorScript({ readonly: true }) : ""}
         const body = await readBody(req);
         const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId });
         if (denied) return denied;
-        return json(setTheme(actor, body));
+        return json(await setTheme(actor, body));
       }
       if (path === "/api/theme/preview" && method === "POST") {
         const body = await readBody(req);
         const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId });
         if (denied) return denied;
-        return json(previewTheme(body));
+        return json(await previewTheme(actor, body));
       }
 
       if (path === "/api/tasks" && method === "GET") {
@@ -3382,7 +4123,9 @@ ${hub ? selectorScript({ readonly: true }) : ""}
     } catch (err) {
       const message = String(err?.message || err);
       const status = message.startsWith("no such") ? 404 : 400;
-      return json({ error: message }, status);
+      // rest keeps the plain error string the builder reads, and carries
+      // the same structured teaching error mcp returns.
+      return json({ error: message, errorDetail: structuredError(err) }, status);
     }
   }
 
@@ -3469,6 +4212,23 @@ if (import.meta.main) {
     });
     store.save();
     console.log(`theme for ${username}: ${definition.name} (${definition.structure} structure)`);
+  } else if (args[0] === "demo-trial") {
+    // trial readiness for the host demo tenant only: blank doc, synthetic
+    // only, public view off, expiring trial wiring+task tokens minted and
+    // printed once for out-of-band relay. run with the unit stopped.
+    //   bun src/server.js demo-trial [--ttl-days 3] [--reset-only]
+    const { resetDemoTrial, mintDemoTrialTokens } = await import("./demo-trial.js");
+    const reset = resetDemoTrial(store);
+    console.log("demo trial reset:", JSON.stringify(reset, null, 2));
+    if (!args.includes("--reset-only")) {
+      const ttlIndex = args.indexOf("--ttl-days");
+      const ttlDays = ttlIndex >= 0 ? Number(args[ttlIndex + 1]) : 3;
+      const minted = await mintDemoTrialTokens(store, { ttlDays });
+      console.log("trial tokens — shown once, relay out of band, revoke after the trial:");
+      for (const cls of ["wiring", "task"]) {
+        console.log(`${cls}: ${minted[cls].token} (id ${minted[cls].tokenId}, expires ${minted[cls].expiresAt})`);
+      }
+    }
   } else if (args[0] === "seed-demo") {
     // public demo provisioning: synthetic demo tenant only, passcode from
     // DEMO_PASSCODE env (never printed, verifier-only at rest). no oz
