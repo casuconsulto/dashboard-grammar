@@ -88,3 +88,27 @@ feed authed scope, hub theme, parity layout, public view OFF
 + bootstrap verifier. counts matched canonical aggregates
 (items 20, projects 17, repos 45, cadpems 64, agenda 5+8,
 travel 3). canonical stays old dash, no flip without signoff.
+
+## mobile defects batch (2026-12-29 13:23 cst, oz iphone)
+
+- dailies entries restored: blog:dailies content type + blog-api
+  provider (public blog api kind=daily, auth none), digest-list
+  unit after daily tech digest, migration inserts into existing oz
+  tenant. live preview: latest daily title present.
+- topbar mobile: buttons wrap two rows, labels full, no ellipsis
+  clipping (was flex 1 1 0 single row cramped).
+- battery values: readout media query specificity fixed
+  (.dg-chip-row.dg-readout 2col <=700px; base 4col was winning),
+  labels full craving/anxiety/depression/discontent/satisfaction/
+  comfort/inspiration/contentment, no CRA/ANX truncation.
+- pet mobile: chase/scroll off + fixed-position pin reset <=640px,
+  pet stays header, no overlap hero/battery cards.
+- no-scores: all-null process-only records excluded from day cards
+  + week strip, retained in check-in count/chart gaps. live
+  preview no-scores count 0.
+- evidence: audit-visual/mobile-fix-side-by-side-{390,1280}.png
+  (before-view original vs after-dashboard), audit-visual overflow
+  0 1280+390, audit-390 clean, bun test 112 pass. commit 5fda01f
+  pushed, preview deployed driver --channel preview --force-target,
+  canonical old dash untouched (X-Served-From: prod). no parity
+  claim; oz mobile eyeball is gate.
