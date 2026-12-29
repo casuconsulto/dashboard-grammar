@@ -328,6 +328,53 @@ const AXIS_KEYS = {
   Inspiration: "inspiration", Contentment: "contentment",
 };
 
+/** oz 2026-12-29: a partial check-in plus an immediate follow-up is
+ * one entry, not separate/empty rows. display-side join only — raw
+ * records are never rewritten. adjacent records within 10 minutes
+ * merge when at least one is partial (fewer than all axes scored,
+ * incl. all-null process-only) and no scored axis conflicts. */
+export const CHECKIN_MERGE_WINDOW_MS = 10 * 60 * 1000;
+export function mergeCheckinPartials(records) {
+  const msOf = (r) => {
+    const t = Date.parse(r?.timestamp || (r?.date && r?.time ? `${r.date}T${r.time}:00` : r?.date || ""));
+    return Number.isFinite(t) ? t : null;
+  };
+  const scored = (r) => Object.values(r?.values || {}).filter((v) => Number.isFinite(v)).length;
+  const total = Object.keys(AXIS_KEYS).length;
+  const joinText = (a, b) => [a, b].filter((s, i, arr) =>
+    typeof s === "string" && s.trim() && arr.indexOf(s) === i).join("\n");
+  const out = [];
+  for (const rec of records) {
+    const prev = out[out.length - 1];
+    const prevMs = prev ? msOf(prev) : null, ms = msOf(rec);
+    const changed = prev && Object.keys(AXIS_KEYS).some((dim) => {
+      const k = AXIS_KEYS[dim];
+      return Number.isFinite(prev.values?.[k]) && Number.isFinite(rec.values?.[k]) &&
+        prev.values[k] !== rec.values[k];
+    });
+    // backend semantics (cads-api record_entry): full+full changed
+    // is a separate measurement; anything partial joins, later wins.
+    const mergeable = prev && prevMs !== null && ms !== null &&
+      ms - prevMs >= 0 && ms - prevMs <= CHECKIN_MERGE_WINDOW_MS &&
+      !(scored(prev) === total && scored(rec) === total && changed);
+    if (!mergeable) { out.push(rec); continue; }
+    for (const k of Object.values(AXIS_KEYS))
+      if (Number.isFinite(rec.values?.[k])) prev.values[k] = rec.values[k];
+    prev.context = { ...(prev.context || {}), ...(rec.context || {}) };
+    const pems = {};
+    for (const [k, v] of Object.entries({ ...(prev.pems || {}), ...(rec.pems || {}) }))
+      if (typeof v === "string" && v.trim()) pems[k] = v;
+    if (Object.keys(pems).length) prev.pems = pems; else delete prev.pems;
+    const detail = joinText(prev.detail, rec.detail);
+    if (detail) prev.detail = detail; else delete prev.detail;
+    const process = joinText(prev.process, rec.process);
+    if (process) prev.process = process; else delete prev.process;
+    if (rec.problems?.length) prev.problems = [...(prev.problems || []), ...rec.problems];
+    prev.mergedCount = (prev.mergedCount || 1) + 1;
+  }
+  return out;
+}
+
 /** dashboard api payload (authed full shape or public subset) -> binding
  * data for every content type the audience may see. pure; tested. */
 export function mapDashboardPayload(data, { audience = "authed", now = new Date() } = {}) {
@@ -371,7 +418,7 @@ export function mapDashboardPayload(data, { audience = "authed", now = new Date(
     }
     return "";
   };
-  out["checkins:axes"] = entries.map((e) => {
+  out["checkins:axes"] = mergeCheckinPartials(entries.map((e) => {
     const values = {}; const context = {};
     for (const [dim, key] of Object.entries(AXIS_KEYS)) {
       values[key] = scoreOf(e, dim); // null = gap glyph + dash, never zero
@@ -383,11 +430,15 @@ export function mapDashboardPayload(data, { audience = "authed", now = new Date(
     const rec = { date: e.date, time, timestamp: e.timestamp || "", values, context,
       range: d.cadpems?.range || null, missed: d.cadpems?.missed || [] };
     if (typeof e.note === "string" && e.note) rec.detail = e.note;
-    if (e.PEMS && typeof e.PEMS === "object") rec.pems = e.PEMS;
+    if (e.PEMS && typeof e.PEMS === "object") {
+      const pems = Object.fromEntries(Object.entries(e.PEMS)
+        .filter(([, v]) => typeof v === "string" && v.trim()));
+      if (Object.keys(pems).length) rec.pems = pems;
+    }
     if (typeof e.process === "string" && e.process) rec.process = e.process;
     if (Array.isArray(e.problems) && e.problems.length) rec.problems = e.problems;
     return rec;
-  });
+  }));
 
   out["groups:needs-you"] = groupRecords(d, audience, true);
   out["groups:still-on-board"] = groupRecords(d, audience, false);

@@ -518,8 +518,10 @@ function multiAxisSeries(data, settings = {}) {
   const lastDays = entries.filter((e) => scoredStr(e)).slice(-recentCount);
   const dayCards = lastDays.map((entry) => {
     const pems = entry?.pems && typeof entry.pems === "object" ? entry.pems : {};
-    const pemsRows = ["Physical", "Emotional", "Mental", "Spiritual"].map((k) =>
-      `<div class="dg-field"><dt>${esc(k.toLowerCase())}</dt><dd>${esc(pems[k] ?? "")}</dd></div>`).join("");
+    // empty PEMS fields never render as label-only rows (oz 2026-12-29)
+    const pemsRows = ["Physical", "Emotional", "Mental", "Spiritual"]
+      .filter((k) => typeof pems[k] === "string" && pems[k].trim())
+      .map((k) => `<div class="dg-field"><dt>${esc(k.toLowerCase())}</dt><dd>${esc(pems[k])}</dd></div>`).join("");
     const ctxLines = axes.map((axis) => entry?.context?.[axis.key]
       ? `<p class="dg-row-detail">${esc(axis.glyph || "▸")} ${esc(axis.label)}: ${esc(entry.context[axis.key])}</p>` : "").join("");
     const problems = asList(entry?.problems).map((pr) => {
@@ -540,7 +542,7 @@ function multiAxisSeries(data, settings = {}) {
       `<span class="dg-row-meta">${esc(scoredStr(entry) || "no scores")}</span><span aria-hidden="true">▾</span></button>` +
       `<div data-day-body hidden>` +
       (entry?.detail ? `<p class="dg-row-detail">note: ${esc(entry.detail)}</p>` : "") + ctxLines +
-      `<dl class="dg-record dg-readout-fields">${pemsRows}</dl>` +
+      (pemsRows ? `<dl class="dg-record dg-readout-fields">${pemsRows}</dl>` : "") +
       (entry?.process ? `<div class="dg-process"><p class="dg-kicker">process</p><p>${esc(entry.process)}</p></div>` : "") +
       (problems ? `<div class="dg-problems"><p class="dg-kicker">problems</p><ul class="dg-list">${problems}</ul></div>` : "") +
       `</div></section>`;
@@ -566,10 +568,14 @@ function multiAxisSeries(data, settings = {}) {
     ? `<div class="dg-still-open"><h3 class="dg-group-title">still open</h3><ul class="dg-list">` +
       openProblems.map((pr) => `<li class="dg-row"><a href="#day-${esc(pr.date)}" data-week-day="${esc(pr.date)}">${esc(pr.date)}</a>` +
         `<span class="dg-row-detail">— ${esc(pr.text)}</span></li>`).join("") + `</ul></div>` : "";
-  const latestPemsEntry = [...entries].reverse().find((e) => e?.pems);
+  const pemsKeys = ["Physical", "Emotional", "Mental", "Spiritual"];
+  const hasPems = (e) => e?.pems && pemsKeys.some((k) =>
+    typeof e.pems[k] === "string" && e.pems[k].trim());
+  const latestPemsEntry = [...entries].reverse().find(hasPems);
   const latestPems = latestPemsEntry ? `<div class="dg-latest-readout"><h3 class="dg-group-title">latest — ${esc(latestPemsEntry.date ?? "")}</h3>` +
-    `<dl class="dg-record dg-readout-fields">${["Physical", "Emotional", "Mental", "Spiritual"].map((k) =>
-      `<div class="dg-field"><dt>${esc(k.toLowerCase())}</dt><dd>${esc(latestPemsEntry.pems[k] ?? "")}</dd></div>`).join("")}</dl></div>` : "";
+    `<dl class="dg-record dg-readout-fields">${pemsKeys
+      .filter((k) => typeof latestPemsEntry.pems[k] === "string" && latestPemsEntry.pems[k].trim())
+      .map((k) => `<div class="dg-field"><dt>${esc(k.toLowerCase())}</dt><dd>${esc(latestPemsEntry.pems[k])}</dd></div>`).join("")}</dl></div>` : "";
   return `<figure class="dg-multi-axis"><div class="dg-chip-row dg-readout">${chips}</div>` +
     `<p><button type="button" data-axis-all aria-pressed="true">all</button> ` +
     `<button type="button" data-markers-toggle aria-pressed="true">markers: emoji</button></p>${svg}` +

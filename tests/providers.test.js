@@ -101,6 +101,25 @@ describe("payload mapping", () => {
     expect(data["digest:edition"].stories.length).toBe(1); expect(data["digest:edition"].editions.length).toBeGreaterThan(0);
     expect(data["digest:archive"][0].label).toContain("2026-12-28");
   });
+  test("partial check-ins within 10 min join one entry; late stays separate (oz dec 29)", () => {
+    const payload = { cadpems: { entries: [
+      { date: "2027-01-01", timestamp: "2027-01-01T12:00:00",
+        scores: { Cravings: 1, Anxiety: 2, Depression: 3, Discontent: 4 },
+        PEMS: { Physical: "", Emotional: "", Mental: "", Spiritual: "" } },
+      { date: "2027-01-01", timestamp: "2027-01-01T12:01:00",
+        scores: { Satisfaction: 5, Comfort: 6, Inspiration: 7, Contentment: 8 },
+        PEMS: { Physical: "p", Emotional: "e" }, process: "proc" },
+      { date: "2027-01-01", timestamp: "2027-01-01T13:00:00",
+        scores: { Anxiety: 1 } }, // outside window: separate
+    ] } };
+    const rows = mapDashboardPayload(payload, { audience: "authed", now })["checkins:axes"];
+    expect(rows.length).toBe(2);
+    expect(rows[0].mergedCount).toBe(2);
+    expect(rows[0].values).toEqual({ cravings: 1, anxiety: 2, depression: 3,
+      discontent: 4, satisfaction: 5, comfort: 6, inspiration: 7, contentment: 8 });
+    expect(rows[0].pems).toEqual({ Physical: "p", Emotional: "e" });
+    expect(rows[0].process).toBe("proc");
+  });
   test("public mapping carries no authed material; scrub is second layer", () => {
     const data = mapDashboardPayload(PAYLOAD, { audience: "public", now });
     expect(data["affect:readout"]).toBeUndefined();

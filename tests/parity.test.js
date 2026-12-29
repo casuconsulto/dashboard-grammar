@@ -241,6 +241,20 @@ describe("oz parity defects dec 29", () => {
     expect(html).not.toContain("no scores");
     expect(html).toContain("3 check-ins");
   });
+  test("empty PEMS fields/latest never render label-only rows (oz dec 29)", () => {
+    const axes = [{ key: "a", label: "axis a", glyph: "◆", polarity: "neg" }];
+    const html = renderComponent("multi-axis-series", [
+      { date: "2027-01-01", values: { a: 5 },
+        pems: { Physical: "p", Emotional: "", Mental: "  ", Spiritual: "" } },
+      { date: "2027-01-02", values: { a: 4 },
+        pems: { Physical: "", Emotional: "", Mental: "", Spiritual: "" } },
+    ], { axes, max: 10, recent: 5 });
+    expect(html).toContain("latest — 2027-01-01");
+    expect(html).toContain("<dt>physical</dt>");
+    expect(html).not.toContain("<dt>emotional</dt>");
+    expect(html).not.toContain("<dt>mental</dt>");
+    expect(html).not.toContain("<dt>spiritual</dt>");
+  });
   test("entry rows open detail only when taskId present (authed wiring)", () => {
     const authed = renderComponent("grouped-list", [
       { title: "one", group: "g", taskId: "t1", status: "needs_you" },
