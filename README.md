@@ -154,18 +154,45 @@ shape + honest 501.
 ## mcp
 
 `POST /mcp`, json-rpc 2.0, bearer token. `tools/list` is filtered by token
-class and `tools/call` enforces the same filter.
+class and `tools/call` enforces the same filter. toolset 1.1.0, 39 tools.
+`initialize` returns instructions (mental map: instance/unit/component/
+provider/theme, token classes, encryption boundary) +
+grammarVersion/themeVersion/toolsetVersion; `describe` teaches the
+caller's class in-band (index, or one tool's purpose/when/example/errors).
 
 - wiring: `list_components`, `list_templates`, `list_units`, `add_unit`,
   `remove_unit`, `reorder_unit`, `set_binding`, `set_settings`,
   `apply_template`, `save_template`, `export_dashboard`,
   `import_dashboard`, `list_overlay`, `add_overlay_component`,
-  `remove_overlay_component`.
+  `remove_overlay_component`, `list_providers`, `describe_provider`,
+  `list_revisions`, `rollback`, `get_theme`, `set_theme`,
+  `list_theme_tokens`, `define_token_type`, `set_token`, `remove_token`,
+  `set_component_binding`, `export_theme`, `import_theme`,
+  `preview_theme`.
 - task: `task_create`, `task_list`, `task_update`, `task_filter`
   (ciphertext + metadata on encrypted instances).
-- either: `docs_search`, `docs_read` (reads
+- either: `describe`, `docs_search`, `docs_read` (reads
   `~/workspace/casu/kb/dashboard-grammar-support.md` when present, else a
-  built-in minimal), `diagnostics` (own instance only).
+  built-in minimal), `diagnostics` (own instance only), `list_audit`
+  (own instance, paged), `support_propose`.
+
+mutating wiring tools accept `dryRun: true` (validate + diff + warnings +
+resulting revision/hash + preview fragment, applies nothing); applied
+mutations bump the doc revision (monotonic + content hash over
+doc+overlay, retention 50, `rollback` restores as a new revision, never
+tasks/tokens/keys) and return revision/hash/diff/warnings. errors are
+structured `{code, message, path?, hint, docsRef?}` with support-store
+catalog codes. every `tools/call` (success, refusal, dry-run marked)
+appends an `mcp.call` audit entry with args summarized as ids/paths only.
+catalogue tools are enriched: components carry purpose/dataShape/
+settingsSchema/example binding, templates purpose + unit summary, units
+component/pane/binding/provider state.
+
+demo trial readiness (host demo tenant only, unit stopped):
+`STORE_PATH=data/store.json bun src/server.js demo-trial [--ttl-days 3]
+[--reset-only]` resets demo to a blank doc (synthetic only, public view
+off), revokes prior trial tokens, and mints expiring trial wiring+task
+tokens printed once. refuses every username except `demo`.
 
 bindings are declarative source-name strings (`tasks:needs-you`,
 `counts:open`, `series:week`, `catalog:projects`, `record:focus`,
@@ -375,8 +402,11 @@ definition (custom tokens included), add/remove custom tokens,
 declare custom token types, typography, component bindings,
 live preview, save/apply, export/import json. wiring api:
 `GET /api/theme`, `PUT /api/theme`, `POST /api/theme/preview`.
-mcp theme tools are specced in the spec and deferred until the
-visual editor is competent; design via export/import meanwhile.
+mcp theme tools shipped 2026-12-29 (toolset 1.1.0): `get_theme`,
+`set_theme`, `list_theme_tokens`, `define_token_type`, `set_token`,
+`remove_token`, `set_component_binding`, `export_theme`,
+`import_theme`, `preview_theme` — same validation/warnings as the
+editor, dry-run supported, custom tokens/types tenant-namespaced.
 
 apply prod style to the live oz tenant (provisioning no-ops on an
 existing store): stop the unit first so the running server cannot
