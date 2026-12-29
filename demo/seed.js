@@ -171,7 +171,7 @@ export function ozParityDoc() {
   add("shared", "digest-list", "shared with you", "shared:with-you", { groupBySource: false, limit: 10 });
   add("travel", "upcoming", "today's travel", "travel:today", { limit: 10 });
   add("projects", "work-list", "projects in motion", "projects:in-motion", { limit: 5, noteLabel: "stalled" });
-  add("repos", "digest-list", "repos", "repos:all", { groupBySource: false, limit: 20 });
+  add("repos", "digest-list", "repos", "repos:all", { groupBySource: false, layout: "repo", limit: 20 });
   add("digest", "digest-edition", "daily tech digest", "digest:edition", {});
   doc = setSettings(doc, "checkins", { recent: 5 });
   return validateGrammarDoc(doc, { registry: globalRegistry, overlay: ozOverlay });

@@ -222,6 +222,22 @@ function digestList(data, settings = {}) {
       (detailOf(r) ? `<span class="dg-row-detail">${esc(detailOf(r))}</span>` : "") +
       (meta ? `<span class="dg-row-meta">${esc(meta)}</span>` : "") + `</li>`;
   };
+  if (settings.layout === "repo") {
+    // original repo row: name + language + date on top line,
+    // description full width below, commit meta last (ellipsis).
+    const repoLine = (r) => {
+      const title = r?.url
+        ? `<a class="dg-row-title" href="${esc(r.url)}" target="_blank" rel="noopener">${esc(titleOf(r))}</a>`
+        : `<span class="dg-row-title">${esc(titleOf(r))}</span>`;
+      return `<li class="dg-repo-row" ${searchAttrs(`${titleOf(r)} ${detailOf(r)} ${r?.source ?? ""}`)}>` +
+        `<div class="dg-repo-top">${title}` +
+        (r?.source ? `<span class="dg-repo-lang">${esc(r.source)}</span>` : "") +
+        (r?.time ? `<span class="dg-repo-date">${esc(r.time)}</span>` : "") + `</div>` +
+        (detailOf(r) ? `<div class="dg-repo-desc">${esc(detailOf(r))}</div>` : "") +
+        (r?.meta ? `<div class="dg-repo-meta">${esc(r.meta)}</div>` : "") + `</li>`;
+    };
+    return `<ul class="dg-list dg-repo-list">${rows.map(repoLine).join("")}</ul>`;
+  }
   if (settings.groupBySource === false)
     return `<ul class="dg-list dg-digest-list">${rows.map(line).join("")}</ul>`;
   const groups = new Map();
@@ -726,6 +742,7 @@ export const globalRegistry = {
       limit: commonSettings.limit,
       emptyText: commonSettings.emptyText,
       groupBySource: { type: "boolean", default: true, label: "group lines by source" },
+      layout: { type: "string", default: "line", label: "row layout (line|repo)" },
     },
     render: digestList,
   },

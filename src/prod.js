@@ -129,10 +129,14 @@ export function applyOzProdStyle(store) {
     const beforeUnits = (pane.units || []).length;
     pane.units = (pane.units || []).filter((unit) => unit.id !== "affect");
     if (pane.units.length !== beforeUnits) removedAffect = true;
-    for (const unit of pane.units || [])
+    for (const unit of pane.units || []) {
+      if (unit.id === "repos" && unit.settings?.layout !== "repo") {
+        unit.settings = { ...(unit.settings || {}), layout: "repo" }; renamed = true;
+      }
       if (unit.id === "checkins" && unit.title !== "the battery") {
         unit.title = "the battery"; renamed = true;
       }
+    }
   }
   validateGrammarDoc(doc, { registry: globalRegistry, overlay: ozOverlay });
   const changed = before.theme !== "hub" || before.title !== doc.title || renamed || removedAffect;

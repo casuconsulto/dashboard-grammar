@@ -862,6 +862,13 @@ const HUB_FRAGMENT_CSS = `
 § a.dg-row-title:hover{text-decoration:underline}
 § .dg-row-detail{flex:1 1 12rem;min-width:0;font-size:12.5px;color:var(--dg-muted);line-height:1.55}
 § .dg-row-meta{font-size:11px;color:var(--dg-muted)}
+§ .dg-repo-row{display:block;border-top:1px solid var(--dg-line);padding:11px 2px 10px}
+§ .dg-repo-list>.dg-repo-row:first-child{border-top:none}
+§ .dg-repo-top{display:flex;align-items:baseline;gap:9px;flex-wrap:wrap}
+§ .dg-repo-lang{font-size:10.5px;font-weight:700;color:var(--dg-muted);text-transform:uppercase;letter-spacing:.8px}
+§ .dg-repo-date{margin-left:auto;font-size:11px;color:var(--dg-muted);white-space:nowrap}
+§ .dg-repo-desc{font-size:12.5px;color:var(--dg-muted);margin-top:1px;line-height:1.55;overflow-wrap:break-word}
+§ .dg-repo-meta{font-size:11px;color:var(--dg-muted);margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 § .dg-task input[type="checkbox"]{accent-color:var(--dg-ok);width:16px;height:16px}
 § .dg-grouped{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px}
 § .dg-digest-group{min-width:0}
@@ -1106,7 +1113,7 @@ export function selectorHeadHtml() {
 
 export function petHtml() {
   return `<figure class="dash-pet"><canvas data-casu-pet data-cols="44" width="264" height="264" data-pet-battery tabindex="0" role="img" aria-label="tacitus, the pet — a sentient ascii smudge"></canvas><figcaption data-pet-caption>tacitus. he changes with the theme.</figcaption></figure>
-<script src="/pet.js" defer></script>`;
+<script src="/pet.js" defer></script><script>addEventListener("load",function(){for(var kv of [["chaseMode","off"],["scrollFollow",false]])document.dispatchEvent(new CustomEvent("casu:component-setting",{detail:{component:"pet",key:kv[0],value:kv[1]}}))})</script>`;
 }
 
 export function selectorSheetHtml() {
