@@ -88,6 +88,7 @@ export const ozOverlay = {
     how: "record {value, label?, secondary?, detail?, status?}; producer computes day counts from its start dates",
     shadow: "shadowing the global counter-hero; real start dates or labels committed to the repo",
     dataShape: "record",
+    delegate: "counter-hero",
     settings: globalRegistry["counter-hero"].settings,
     render: (data, settings) => globalRegistry["counter-hero"].render(data, settings),
   },
@@ -98,6 +99,7 @@ export const ozOverlay = {
     how: "records {date, time?, values:{axisKey:number|null}, detail?}; null is a gap, never zero; glyph+label+dash, never color alone",
     shadow: "shadowing the global multi-axis-series; real scores or axis taxonomy committed to the repo",
     dataShape: "list-of-records",
+    delegate: "multi-axis-series",
     settings: globalRegistry["multi-axis-series"].settings,
     render: (data, settings) => globalRegistry["multi-axis-series"].render(data, settings),
   },
@@ -335,6 +337,7 @@ export async function seedDemo(store) {
       encrypted: false,
       publicView: false,
       grammarDoc: ozDoc(),
+      overlay: ozOverlay,
     });
     for (const [group, status, priority, due, title, body, notes] of OZ_ROWS) {
       instance.tasks.push({

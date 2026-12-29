@@ -51,6 +51,7 @@ import {
   b64encode,
 } from "./crypto.js";
 import { handleMcp } from "./mcp.js";
+import { hydrateOverlay, normalizeOverlay, validateOverlayEntry } from "./overlay.js";
 import {
   PASSKEY_ALGS,
   PASSKEY_TRANSPORTS,
@@ -139,10 +140,23 @@ function registryMap(core) {
   return core.registry.globalRegistry || core.registry.registry || core.registry.COMPONENTS || null;
 }
 
-function catalogueOf(core) {
+function overlayMap(core, instance) {
+  const global = registryMap(core);
+  if (!global || !instance) return {};
+  return hydrateOverlay(instance.overlay || [], instance.username, global);
+}
+
+function mergedRegistry(core, instance) {
+  const global = registryMap(core);
+  if (!global) return null;
+  return { ...global, ...overlayMap(core, instance) };
+}
+
+function catalogueOf(core, instance = null) {
   let components = [];
   if (typeof core.registry.componentDocs === "function") {
-    components = core.registry.componentDocs();
+    components = core.registry.componentDocs(mergedRegistry(core, instance) || undefined)
+      .map((c) => ({ ...c, source: instance && (instance.overlay || []).some((o) => o.id === c.id) ? "overlay" : "global" }));
   } else {
     const map = registryMap(core) || {};
     components = Object.entries(map).map(([id, entry]) => {
@@ -168,11 +182,11 @@ function unitsOf(doc) {
   return doc.panes.flatMap((pane) => (pane.units || []).map((u) => ({ ...u, paneId: pane.id })));
 }
 
-function validateDoc(core, doc) {
+function validateDoc(core, doc, instance = null) {
   const fn = core.grammar.validateGrammarDoc;
   if (typeof fn !== "function") return { ok: true, errors: [] };
   try {
-    fn(structuredClone(doc), registryMap(core) || undefined);
+    fn(structuredClone(doc), mergedRegistry(core, instance) || undefined);
     return { ok: true, errors: [] };
   } catch (err) {
     return { ok: false, errors: [String(err?.message || err)] };
@@ -185,27 +199,27 @@ function slugId(prefix) {
 
 // bindings are declarative source-name strings. accept a string, or an
 // object {source, group} / {group} from friendlier callers, normalize here.
-function normalizeBinding(binding, componentId, core) {
+function normalizeBinding(binding, componentId, core, instance = null) {
   if (typeof binding === "string" && binding) return binding;
   if (binding && typeof binding === "object") {
     const source = binding.source || "tasks";
     return binding.group ? source + ":" + binding.group : source + ":all";
   }
-  const shape = registryMap(core)?.[componentId]?.dataShape;
+  const shape = mergedRegistry(core, instance)?.[componentId]?.dataShape;
   if (shape === "count") return "counts:open";
   if (shape === "series") return "series:week";
   if (shape === "record") return "record:focus";
   return "tasks:all";
 }
 
-function makeUnit(core, componentId, extra = {}) {
+function makeUnit(core, componentId, extra = {}, instance = null) {
   const settings = { ...(extra.settings || {}) };
   const title = extra.title || settings.title || componentId.replaceAll("-", " ");
   delete settings.title; // title is a unit field, not a setting, in the grammar
   const unit = {
     id: extra.id || slugId("unit"),
     component: componentId,
-    binding: normalizeBinding(extra.binding, componentId, core),
+    binding: normalizeBinding(extra.binding, componentId, core, instance),
     title,
   };
   if (Object.keys(settings).length) unit.settings = settings;
@@ -495,7 +509,7 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
   // ----- wiring ops (shared by rest + mcp) -----
 
   function setDoc(actor, doc, action) {
-    const check = validateDoc(core, doc);
+    const check = validateDoc(core, doc, actor.instance);
     if (!check.ok) throw new Error(`invalid grammar doc: ${check.errors.join("; ")}`);
     actor.instance.grammarDoc = doc;
     record(actor, action, { unitCount: unitsOf(doc).length });
@@ -510,7 +524,7 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
   }
 
   const wiringOps = (actor) => ({
-    list_components: async () => ({ components: catalogueOf(core).components, corePresent: core.present }),
+    list_components: async () => ({ components: catalogueOf(core, actor.instance).components, overlay: actor.instance.overlay || [], corePresent: core.present }),
     list_templates: async () => ({
       templates: [
         ...catalogueOf(core).templates.map(({ id, name }) => ({ id, name, source: "catalogue" })),
@@ -524,7 +538,7 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
       if (!componentId) throw new Error("componentId is required");
       const doc = ensureDoc(actor);
       const paneId = args.paneId || doc.panes[0]?.id;
-      const unit = makeUnit(core, componentId, args);
+      const unit = makeUnit(core, componentId, args, actor.instance);
       let next;
       if (typeof core.grammar.addUnit === "function") {
         next = core.grammar.addUnit(doc, paneId, unit, args.index);
@@ -579,7 +593,7 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
       const doc = ensureDoc(actor);
       const unit = unitsOf(doc).find((u) => u.id === unitId);
       if (!unit) throw new Error("no such unit: " + unitId);
-      const bindingString = normalizeBinding(binding, unit.component, core);
+      const bindingString = normalizeBinding(binding, unit.component, core, actor.instance);
       let next;
       if (typeof core.grammar.setBinding === "function") {
         next = core.grammar.setBinding(doc, unitId, bindingString);
@@ -612,17 +626,36 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
     },
     apply_template: async ({ templateId }) => {
       const saved = (actor.instance.savedTemplates || []).find((t) => t.id === templateId || t.name === templateId);
-      const catalogueTemplate = catalogueOf(core).templates.find((t) => t.id === templateId);
+      const catalogueTemplate = catalogueOf(core, actor.instance).templates.find((t) => t.id === templateId);
       const templateDoc = saved?.doc || catalogueTemplate?.doc;
       if (!templateDoc) throw new Error("no such template: " + templateId);
-      let doc;
-      if (typeof core.grammar.instantiateTemplate === "function") {
-        doc = core.grammar.instantiateTemplate(structuredClone(templateDoc), { registry: registryMap(core) || undefined });
-      } else {
-        doc = structuredClone(templateDoc);
+      // a saved template carries the overlay it was saved with; merge it
+      // in (same-tenant namespace enforced) before validating the doc.
+      const priorOverlay = actor.instance.overlay || [];
+      if (saved?.overlay?.length) {
+        const merged = [...priorOverlay];
+        for (const entry of normalizeOverlay(saved.overlay, actor.instance.username, registryMap(core))) {
+          const existing = merged.find((o) => o.id === entry.id);
+          if (existing && JSON.stringify(existing) !== JSON.stringify(entry))
+            throw new Error(`template overlay component "${entry.id}" conflicts with this instance's definition`);
+          if (!existing) merged.push(entry);
+        }
+        actor.instance.overlay = merged;
       }
-      setDoc(actor, doc, "template.apply");
-      return { applied: templateId, units: unitsOf(doc) };
+      try {
+        let doc;
+        if (typeof core.grammar.instantiateTemplate === "function") {
+          doc = core.grammar.instantiateTemplate(structuredClone(templateDoc),
+            { registry: mergedRegistry(core, actor.instance) || undefined });
+        } else {
+          doc = structuredClone(templateDoc);
+        }
+        setDoc(actor, doc, "template.apply");
+        return { applied: templateId, units: unitsOf(doc), overlay: actor.instance.overlay || [] };
+      } catch (err) {
+        actor.instance.overlay = priorOverlay; // failed apply changes nothing
+        throw err;
+      }
     },
     save_template: async ({ name }) => {
       if (!name) throw new Error("name is required");
@@ -631,6 +664,7 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
         id: randomId("tpl_"),
         name: String(name),
         doc: structuredClone(ensureDoc(actor)),
+        overlay: structuredClone(actor.instance.overlay || []),
         createdAt: new Date().toISOString(),
       };
       actor.instance.savedTemplates.push(entry);
@@ -639,22 +673,61 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
     },
     export_dashboard: async () => {
       const doc = ensureDoc(actor);
+      const overlay = structuredClone(actor.instance.overlay || []);
       if (typeof core.grammar.exportDoc === "function") {
-        return { export: core.grammar.exportDoc(structuredClone(doc), registryMap(core) || undefined) };
+        return { export: core.grammar.exportDoc(structuredClone(doc), mergedRegistry(core, actor.instance) || undefined), overlay };
       }
-      return { export: JSON.stringify(doc, null, 2) };
+      return { export: JSON.stringify(doc, null, 2), overlay };
     },
     import_dashboard: async (args) => {
-      const raw = args.text ?? args.doc ?? args.export;
-      if (raw === undefined || raw === null) throw new Error("doc or text is required");
-      let doc;
-      if (typeof core.grammar.importDoc === "function") {
-        doc = core.grammar.importDoc(raw, registryMap(core) || undefined);
-      } else {
-        doc = typeof raw === "string" ? JSON.parse(raw) : raw;
+      // accepts {doc|text|export, overlay?} or an exported bundle
+      // {export, overlay} / {doc, overlay}. all-or-nothing: overlay and
+      // doc validate together before either is stored.
+      let raw = args.text ?? args.doc ?? args.export;
+      let overlayInput = args.overlay;
+      if (raw && typeof raw === "object" && !raw.panes && (raw.doc || raw.export)) {
+        overlayInput = overlayInput ?? raw.overlay;
+        raw = raw.doc ?? raw.export;
       }
-      setDoc(actor, doc, "dashboard.import");
-      return { units: unitsOf(doc) };
+      if (raw === undefined || raw === null) throw new Error("doc or text is required");
+      const priorOverlay = actor.instance.overlay || [];
+      if (overlayInput !== undefined) {
+        actor.instance.overlay = normalizeOverlay(overlayInput, actor.instance.username, registryMap(core));
+      }
+      try {
+        let doc;
+        if (typeof core.grammar.importDoc === "function") {
+          doc = core.grammar.importDoc(raw, mergedRegistry(core, actor.instance) || undefined);
+        } else {
+          doc = typeof raw === "string" ? JSON.parse(raw) : raw;
+        }
+        setDoc(actor, doc, "dashboard.import");
+        return { units: unitsOf(doc), overlay: actor.instance.overlay || [] };
+      } catch (err) {
+        actor.instance.overlay = priorOverlay; // failed import changes nothing
+        throw err;
+      }
+    },
+    list_overlay: async () => ({ overlay: actor.instance.overlay || [] }),
+    add_overlay_component: async (args) => {
+      const entry = validateOverlayEntry(args.component || args, actor.instance.username, registryMap(core));
+      const existing = (actor.instance.overlay || []).find((o) => o.id === entry.id);
+      if (existing) throw new Error(`overlay component "${entry.id}" already exists on this instance; remove it first to redefine it`);
+      actor.instance.overlay = [...(actor.instance.overlay || []), entry];
+      record(actor, "overlay.add", { componentId: entry.id, delegate: entry.delegate });
+      return { component: entry, overlay: actor.instance.overlay };
+    },
+    remove_overlay_component: async ({ componentId, id }) => {
+      const target = componentId || id;
+      if (!target) throw new Error("componentId is required");
+      const inUse = unitsOf(ensureDoc(actor)).filter((u) => u.component === target).map((u) => u.id);
+      if (inUse.length)
+        throw new Error(`overlay component "${target}" is in use by unit(s) ${inUse.join(", ")}; remove those units first`);
+      const before = (actor.instance.overlay || []).length;
+      actor.instance.overlay = (actor.instance.overlay || []).filter((o) => o.id !== target);
+      if (actor.instance.overlay.length === before) throw new Error("no such overlay component: " + target);
+      record(actor, "overlay.remove", { componentId: target });
+      return { overlay: actor.instance.overlay };
     },
   });
 
@@ -668,6 +741,7 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
       encrypted: instance.encrypted,
       publicView: instance.publicView,
       unitCount: unitsOf(instance.grammarDoc).length,
+      overlayComponents: (instance.overlay || []).map((o) => o.id),
       taskCount: instance.tasks.length,
       tasksByStatus: byStatus,
       tokenCount: instance.tokens.filter((t) => !t.revokedAt && !isTokenExpired(t)).length,
@@ -857,7 +931,7 @@ document.getElementById("passkey").addEventListener("click", async () => {
       const binding = unit.binding || "tasks:all";
       if (binding in data) continue;
       const [source, arg] = binding.split(":");
-      const shape = registryMap(core)?.[unit.component]?.dataShape;
+      const shape = mergedRegistry(core, instance)?.[unit.component]?.dataShape;
       if (shape === "count" || source === "counts") {
         const rows = arg === "open" || !arg
           ? records.filter((r) => r.status !== "done")
@@ -887,7 +961,7 @@ document.getElementById("passkey").addEventListener("click", async () => {
     const fn = core.render.renderDashboard || core.grammar.renderDashboard;
     if (typeof fn === "function" && instance.grammarDoc?.panes) {
       try {
-        const out = await fn(structuredClone(instance.grammarDoc), dataByBinding(instance, tasks));
+        const out = await fn(structuredClone(instance.grammarDoc), dataByBinding(instance, tasks), overlayMap(core, instance));
         if (typeof out === "string" && out) return out;
       } catch { /* fall back to listing; validation errors surface in builder ops */ }
     }
@@ -940,6 +1014,11 @@ document.getElementById("passkey").addEventListener("click", async () => {
 <input id="save-template-name" placeholder="template name" aria-label="template name">
 <button id="save-template" type="button">save template</button>
 </div>
+<h3>overlay components (this instance only, declarative)</h3>
+<div id="overlay-list"></div>
+<label for="overlay-json">add overlay component (json: id in your namespace, purpose/when/how/shadow, dataShape, delegate)</label>
+<textarea id="overlay-json"></textarea>
+<p><button id="overlay-add" type="button">add overlay component</button></p>
 <h3>export / import</h3>
 <label for="export-text">grammar doc</label>
 <textarea id="export-text"></textarea>
@@ -1154,8 +1233,8 @@ document.getElementById("save-template").addEventListener("click", async () => {
 });
 document.getElementById("export-btn").addEventListener("click", async () => {
   const data = await api("/api/export");
-  document.getElementById("export-text").value =
-    typeof data.export === "string" ? data.export : JSON.stringify(data.export, null, 2);
+  document.getElementById("export-text").value = JSON.stringify(
+    {export: typeof data.export === "string" ? JSON.parse(data.export) : data.export, overlay: data.overlay || []}, null, 2);
 });
 document.getElementById("import-btn").addEventListener("click", async () => {
   try {
@@ -1230,7 +1309,31 @@ document.getElementById("enroll-passkey").addEventListener("click", async () => 
   }
 });
 
-refreshTasks(); refreshBuilder(); refreshTokens(); refreshPasskeys(); refreshAudit();
+async function refreshOverlay() {
+  const {overlay} = await api("/api/overlay");
+  const list = document.getElementById("overlay-list");
+  list.replaceChildren(...(overlay.length ? overlay.map((o) => {
+    const card = el("div", null, "card");
+    card.append(el("strong", o.id), el("span", "▦ delegate: " + o.delegate, "chip"),
+      el("span", o.dataShape, "chip"), el("div", o.purpose, "muted"));
+    const remove = el("button", "remove");
+    remove.addEventListener("click", async () => {
+      try { await api("/api/overlay/" + encodeURIComponent(o.id), {method:"DELETE"});
+        msg("overlay component removed"); refreshOverlay(); refreshBuilder(); refreshAudit();
+      } catch (err) { msg(String(err.message || err)); }
+    });
+    card.append(remove);
+    return card;
+  }) : [el("p", "no overlay components yet.", "muted")]));
+}
+document.getElementById("overlay-add").addEventListener("click", async () => {
+  try {
+    const component = JSON.parse(document.getElementById("overlay-json").value);
+    await api("/api/overlay", {method:"POST", body: JSON.stringify({component})});
+    msg("overlay component added"); refreshOverlay(); refreshBuilder(); refreshAudit();
+  } catch (err) { msg(String(err.message || err)); }
+});
+refreshTasks(); refreshBuilder(); refreshTokens(); refreshPasskeys(); refreshAudit(); refreshOverlay();
 </script>
 </main></body></html>`;
   }
@@ -1566,7 +1669,7 @@ ${rendered}
       if (path === "/api/catalogue" && method === "GET") {
         const denied = guard(actor, { classes: ["wiring"], namedInstanceId });
         if (denied) return denied;
-        return json({ components: catalogueOf(core).components, corePresent: core.present });
+        return json({ components: catalogueOf(core, actor.instance).components, overlay: actor.instance.overlay || [], corePresent: core.present });
       }
       if (path === "/api/templates" && method === "GET") {
         const denied = guard(actor, { classes: ["wiring"], namedInstanceId });
@@ -1611,6 +1714,23 @@ ${rendered}
           if (denied) return denied;
           return json(await wiringOps(actor).set_settings({ unitId, settings: body.settings ?? body }));
         }
+      }
+      if (path === "/api/overlay" && method === "GET") {
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId });
+        if (denied) return denied;
+        return json(await wiringOps(actor).list_overlay());
+      }
+      if (path === "/api/overlay" && method === "POST") {
+        const body = await readBody(req);
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId });
+        if (denied) return denied;
+        return json(await wiringOps(actor).add_overlay_component(body), 201);
+      }
+      const overlayMatch = path.match(/^\/api\/overlay\/(.+)$/);
+      if (overlayMatch && method === "DELETE") {
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId });
+        if (denied) return denied;
+        return json(await wiringOps(actor).remove_overlay_component({ componentId: decodeURIComponent(overlayMatch[1]) }));
       }
       if (path === "/api/templates/apply" && method === "POST") {
         const body = await readBody(req);

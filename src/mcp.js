@@ -31,8 +31,11 @@ export const MCP_TOOLS = [
   { name: "set_settings", class: "wiring", description: "set a unit's settings", inputSchema: obj({ unitId: str, settings: { type: "object" } }, ["unitId", "settings"]) },
   { name: "apply_template", class: "wiring", description: "apply a template to this instance's dashboard", inputSchema: obj({ templateId: str }, ["templateId"]) },
   { name: "save_template", class: "wiring", description: "save this instance's current dashboard as a named template on the instance", inputSchema: obj({ name: str }, ["name"]) },
-  { name: "export_dashboard", class: "wiring", description: "export this instance's grammar doc", inputSchema: obj() },
-  { name: "import_dashboard", class: "wiring", description: "import a grammar doc (object or exported json text), replacing this instance's dashboard wiring", inputSchema: obj({ doc: { type: "object" }, text: str }) },
+  { name: "export_dashboard", class: "wiring", description: "export this instance's grammar doc plus its overlay components", inputSchema: obj() },
+  { name: "import_dashboard", class: "wiring", description: "import a grammar doc (object or exported json text) with optional overlay components, replacing this instance's dashboard wiring; all-or-nothing", inputSchema: obj({ doc: { type: "object" }, text: str, overlay: { type: "array" } }) },
+  { name: "list_overlay", class: "wiring", description: "list this instance's overlay components (declarative, tenant-namespaced)", inputSchema: obj() },
+  { name: "add_overlay_component", class: "wiring", description: "add a declarative overlay component in this tenant's namespace delegating to a global component; never code, never shadowing a global", inputSchema: obj({ component: { type: "object" } }, ["component"]) },
+  { name: "remove_overlay_component", class: "wiring", description: "remove an overlay component by id (refused while units use it)", inputSchema: obj({ componentId: str }, ["componentId"]) },
   // task class
   { name: "task_create", class: "task", description: "create a task; content is encrypted at rest on encrypted instances", inputSchema: obj({ title: str, body: str, notes: str, status: str, priority: str, due: str, group: str }) },
   { name: "task_list", class: "task", description: "list tasks; encrypted instances return ciphertext + metadata", inputSchema: obj() },

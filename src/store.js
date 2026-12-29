@@ -23,6 +23,7 @@ import {
   generateAgentKeyPair,
   randomId,
 } from "./crypto.js";
+import { normalizeOverlay } from "./overlay.js";
 
 export class Store {
   constructor({ path = null } = {}) {
@@ -133,6 +134,7 @@ export async function provisionInstance(store, {
   agentPublicKeyJwk = null,
   generateAgentKey = false,
   grammarDoc = null,
+  overlay = null,
 } = {}) {
   if (!username || !passcode) throw new Error("username and passcode are required");
   if (store.getByUsername(username)) throw new Error(`username already provisioned: ${username}`);
@@ -151,6 +153,9 @@ export async function provisionInstance(store, {
       shell: { banner: true, search: true },
       panes: [{ id: "main", label: "main", units: [] }],
     },
+    // per-instance overlay components, declarative stored form
+    // (src/overlay.js); render functions hydrate from delegates.
+    overlay: normalizeOverlay(overlay, username),
     tasks: [],
     tokens: [],
     passkeys: [], // enrolled webauthn credentials, public material only
