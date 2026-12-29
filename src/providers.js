@@ -204,13 +204,15 @@ export function validateBindings(instance, doc, env = process.env) {
     const st = providerState(instance, provider.id, env);
     if (st.state !== "ready" && st.state !== "degraded") {
       throw new Error(`unit "${unit.id}": binding "${binding}" needs provider "${provider.id}" ` +
-        `but its state is "${st.state}" — set it up in the builder (providers) before wiring this unit`);
+        `but its state is "${st.state}" — setup: the tenant configures provider "${provider.id}" in the builder (providers) ` +
+        `with a credential ref (never a raw secret over mcp); call describe_provider {providerId:"${provider.id}"} for this instance's state, or bind a local source like tasks:needs-you meanwhile`);
     }
     if (CONTENT_TYPES[binding].scope === "public") {
       const pub = providerState(instance, "dashboard-feed-public", env);
       if (pub.state !== "ready" && pub.state !== "degraded") {
         throw new Error(`unit "${unit.id}": binding "${binding}" needs provider "dashboard-feed-public" ` +
-          `for the public view but its state is "${pub.state}" — set it up in the builder (providers)`);
+          `for the public view but its state is "${pub.state}" — setup: the tenant configures provider "dashboard-feed-public" in the builder (providers) ` +
+          `with a credential ref; call describe_provider {providerId:"dashboard-feed-public"} for this instance's state`);
       }
     }
   }

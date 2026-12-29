@@ -28,6 +28,7 @@ import {
   randomId,
 } from "./crypto.js";
 import { normalizeOverlay } from "./overlay.js";
+import { createHash } from "node:crypto";
 
 export class Store {
   // backup rotation: a throttled copy beside the store before overwrite,
@@ -224,8 +225,77 @@ export async function provisionInstance(store, {
     }
   }
 
+  ensureRevisions(instance, "system");
   store.putInstance(instance);
   return { instance, instanceKeyRaw, agentPrivateKeyJwk };
+}
+
+// ---------- doc revisions ----------
+// every applied wiring mutation bumps a monotonic revision with a content
+// hash over {grammarDoc, overlay}. history snapshots doc+overlay only —
+// never tasks, tokens, or keys — retention last 50 per instance. rollback
+// restores a snapshot as a new revision (server-side), so history is
+// append-only and audited. stored on the instance as
+// instance.revisions = {current, hash, history:[{revision, hash, at,
+// actor, action, doc, overlay}]}.
+
+export const REVISION_RETENTION = 50;
+
+export function canonicalJson(value) {
+  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
+  if (Array.isArray(value)) return "[" + value.map(canonicalJson).join(",") + "]";
+  const keys = Object.keys(value).filter((k) => value[k] !== undefined).sort();
+  return "{" + keys.map((k) => JSON.stringify(k) + ":" + canonicalJson(value[k])).join(",") + "}";
+}
+
+export function docHash(doc, overlay = []) {
+  return createHash("sha256").update(canonicalJson({ doc, overlay })).digest("hex");
+}
+
+function revisionSnapshot(instance, revision, actor, action) {
+  const doc = structuredClone(instance.grammarDoc);
+  const overlay = structuredClone(instance.overlay || []);
+  return {
+    revision,
+    hash: docHash(doc, overlay),
+    at: new Date().toISOString(),
+    actor,
+    action,
+    doc,
+    overlay,
+  };
+}
+
+// baseline/sync: first sight creates revision 1 from the current doc; a
+// doc changed outside the revision path (cli, prod style) is adopted as a
+// new "external" revision rather than leaving a stale hash lying around.
+export function ensureRevisions(instance, actor = "system") {
+  if (!instance.grammarDoc) return null;
+  const currentHash = docHash(instance.grammarDoc, instance.overlay || []);
+  if (!instance.revisions || !Array.isArray(instance.revisions.history) ||
+      !instance.revisions.history.length) {
+    const snap = revisionSnapshot(instance, 1, actor, "revision.baseline");
+    instance.revisions = { current: 1, hash: snap.hash, history: [snap] };
+    return instance.revisions;
+  }
+  if (instance.revisions.hash !== currentHash) {
+    return commitRevision(instance, actor, "revision.external");
+  }
+  return instance.revisions;
+}
+
+export function commitRevision(instance, actor, action) {
+  const prior = instance.revisions;
+  const next = (prior?.current || 0) + 1;
+  const snap = revisionSnapshot(instance, next, actor, action);
+  const history = [...(prior?.history || []), snap].slice(-REVISION_RETENTION);
+  instance.revisions = { current: next, hash: snap.hash, history };
+  return instance.revisions;
+}
+
+export function currentRevision(instance) {
+  const rev = ensureRevisions(instance);
+  return rev ? { revision: rev.current, hash: rev.hash } : { revision: 0, hash: null };
 }
 
 export function audit(instance, actor, action, detail = {}) {
