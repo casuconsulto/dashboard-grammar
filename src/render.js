@@ -25,7 +25,7 @@
 import { esc, validateGrammarDoc, GrammarError } from "./grammar.js";
 import { globalRegistry, mergeOverlay, statusLabel, statusText } from "./registry.js";
 
-const ATTENTION = new Set(["blocked", "failed", "error", "down", "overdue", "warn", "warning", "stale"]);
+const ATTENTION = new Set(["blocked", "failed", "error", "down", "overdue", "warn", "warning", "stale", "needs_you", "stalled"]);
 
 function checkDataShape(unit, entry, data) {
   const shape = entry.dataShape;
@@ -47,9 +47,16 @@ function checkDataShape(unit, entry, data) {
 }
 
 /** counts derived from data for the shell banner: total items across
- * list/series/count bindings, and how many records need attention. */
+ * list/series/count bindings, how many records need attention, and
+ * per-status counts for the shell pills (glyph + label + count).
+ * banner/pills are shell chrome derived from unit data, not units. */
 function deriveCounts(doc, registryMap, dataByBinding) {
   let items = 0, attention = 0, missing = 0;
+  const byStatus = new Map();
+  const noteStatus = (status) => {
+    const word = String(status ?? "").trim().toLowerCase();
+    if (word) byStatus.set(word, (byStatus.get(word) ?? 0) + 1);
+  };
   for (const pane of doc.panes) {
     for (const unit of pane.units) {
       const entry = registryMap[unit.component];
@@ -57,8 +64,10 @@ function deriveCounts(doc, registryMap, dataByBinding) {
       if (data === undefined) { missing++; continue; }
       if (entry.dataShape === "list-of-records" && Array.isArray(data)) {
         items += data.length;
-        for (const r of data)
+        for (const r of data) {
+          noteStatus(r?.status);
           if (ATTENTION.has(String(r?.status ?? "").toLowerCase())) attention++;
+        }
       } else if (entry.dataShape === "series" && Array.isArray(data)) {
         items += data.length;
       } else if (entry.dataShape === "count") {
@@ -72,7 +81,10 @@ function deriveCounts(doc, registryMap, dataByBinding) {
       }
     }
   }
-  return { items, attention, missing };
+  const statusPills = [...byStatus.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 6);
+  return { items, attention, missing, statusPills };
 }
 
 function renderUnit(unit, registryMap, dataByBinding) {
@@ -123,6 +135,13 @@ const CSS = `
 .dg-field dd{margin:0;flex:1 1 10rem;min-width:0}
 .dg-group-title{font-size:.95rem;margin:.7rem 0 .2rem}
 .dg-empty{opacity:.8}
+.dg-chip-row{display:flex;flex-wrap:wrap;gap:.35rem;margin:.3rem 0}
+.dg-hero{display:flex;flex-wrap:wrap;gap:.2rem .8rem;align-items:baseline}
+.dg-hero-value{font-size:2.6rem;font-weight:700;line-height:1}
+.dg-hero-label{font-size:1.05rem;font-weight:600}
+.dg-hero-secondary{border:1px solid currentColor;border-radius:999px;padding:.05rem .55rem;white-space:nowrap}
+.dg-multi-axis{margin:0}
+.dg-multi-axis svg{display:block;height:auto}
 `.trim();
 
 /** render a validated grammar doc to an html fragment.
@@ -142,6 +161,8 @@ export function renderDashboard(doc, dataByBinding = {}, overlay) {
     (counts.missing
       ? `<span class="dg-pill">${esc(statusLabel("warn", `${counts.missing} bindings without data`))}</span>`
       : "") +
+    counts.statusPills.map(([status, n]) =>
+      `<span class="dg-pill" data-status-pill="${esc(status)}">${esc(statusText(status))} (${n})</span>`).join("") +
     `</header>`;
 
   const search = shell.search === false ? "" :

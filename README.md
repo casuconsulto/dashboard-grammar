@@ -180,6 +180,76 @@ device"), never anonymous and never by token.
   binding rules; they do not prove that device, and nothing here
   claims they do.
 
+## oz dash parity (slice a)
+
+the host dashboard's information sections, migrated onto grammar
+units. parity means the same sections rendered through the grammar,
+not a pixel clone. the oz tenant doc (`ozParityDoc()` in
+`demo/seed.js`) is built through the same builder operations and
+document format as any tenant — instantiate, `addUnit` per section,
+`setSettings`, validate against global registry + tenant overlay —
+and seeded with synthetic-but-section-shaped data only
+(`ozParityData()`). no real tenant values, labels, or taxonomy are
+committed; real data arrives through the declared source bindings
+(`PARITY_BINDINGS` in `demo/seed.js`: binding → shape, fields, real
+source). those bindings are declarations, not live wiring (below).
+
+| host section (source render fn) | grammar form | binding |
+|---|---|---|
+| header, banner, filter pills, search (`renderBanner`, `renderPills`) | shell chrome: banner counts + per-status pills (glyph + label + count) derived from unit data, search input | — |
+| streak hero (`renderSoberHero`) | overlay `oz:counter-hero` over global `counter-hero` (record) | `counter:streak` |
+| check-in chart (`renderCadpems`) | overlay `oz:multi-axis-series` over global `multi-axis-series` (list-of-records; axes declared in settings) | `checkins:axes` |
+| needs you / still on the board (`renderGroups`) | `grouped-list` ×2 (group headings + counts, status/priority glyph + text) | `groups:needs-you`, `groups:still-on-board` |
+| today at a glance (`renderBasics`) | `chip-row` | `basics:today` |
+| rail: for you / shared (`renderRail`) | `digest-list` flat | `modules:for-you`, `shared:with-you` |
+| rail: coming up (`renderRail`) | `upcoming` | `agenda:coming-up` |
+| today's travel (`renderTravel`) | `upcoming` with legs; unverified legs say so in words | `travel:today` |
+| projects in motion (`renderProjects`) | `work-list` (status/priority/tag/date, stall line) | `projects:in-motion` |
+| repos (`renderRepos`) | `digest-list` flat, linked titles, commit meta | `repos:all` |
+| daily digest (`renderDigest`) | `record-card` edition + `digest-list` stories (rank/url/meta, grouped by source) + `digest-list` projects + `chip-row` archive | `digest:edition`, `digest:stories`, `digest:projects`, `digest:archive` |
+
+overlay components live in the tenant's own namespace (`oz:`),
+merge at render via `mergeOverlay`, cannot shadow a global id, and
+delegate to the generalized global renders — tenant taxonomy
+(labels, axis keys/glyphs/polarity, scale) is declared in unit
+settings and binding data, not code. status and axes are never
+color alone: glyph + label everywhere, axes also told apart by
+dash pattern, missing scores are gaps, never zero. a
+taxonomy-free version of the same section shapes ships as
+`templates/sections.json` (global units only).
+
+honest gaps, not parity claims:
+
+- live data wiring: `PARITY_BINDINGS` documents each source, but
+  no producer in this repo reads the real sources yet. the server
+  producer resolves bindings against task rows only, so parity
+  bindings render synthetic data in tests and honest no-data /
+  task-shaped approximations in the seeded server until producers
+  land.
+- server overlay hook: `renderDashboard(doc, data, overlay)` and
+  validation accept the tenant overlay, but the server slice does
+  not yet persist a per-instance overlay or pass it to
+  render/validate/builder/mcp. until it does, the seeded oz doc
+  renders through the grammar in tests, and the server page falls
+  back to its listing render for that instance.
+- interactions with no v1 grammar form: item detail sheet,
+  dispatch-to-agent, status filter behavior (pills are counts in
+  shell chrome), collapse/show-more, digest edition navigation,
+  chart chip solo/marker toggle, and the crossword pause section.
+  search attributes are present for host filtering.
+- chart fidelity: the multi-axis chart spaces check-ins by entry
+  order, not actual timestamp, and does not break lines on long
+  time gaps; latest chips, averages/highest, and recent entries
+  carry the numbers.
+- nothing is deployed and the canonical dashboard is untouched;
+  flipping tenant zero onto this doc is oz's call.
+
+tests: `bun test tests/parity.test.js` — doc construction via
+builder ops, overlay required + shadow refusal, binding coverage,
+every section rendering synthetic content, shell pills, gap-not-
+zero, no private taxonomy in the parity surface, sections
+template, seed provisioning.
+
 ## honest limits
 
 - this is encryption at rest against the stored material, not against a

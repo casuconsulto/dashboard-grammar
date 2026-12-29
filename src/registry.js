@@ -54,14 +54,24 @@ export function statusLabel(state, text) {
 const STATUS_WORDS = {
   ok: "ok", done: "ok", complete: "ok", live: "ok", healthy: "ok",
   warn: "warn", warning: "warn", overdue: "warn", stale: "warn", waiting: "warn",
+  needs_you: "warn", stalled: "warn", unverified: "warn",
   bad: "bad", blocked: "bad", failed: "bad", error: "bad", down: "bad",
-  info: "info", doing: "info", active: "info", open: "info",
+  info: "info", doing: "info", active: "info", open: "info", working: "info",
   todo: "reference", queued: "reference", reference: "reference", note: "reference",
+  watching: "reference",
 };
 export function statusText(status) {
   const word = String(status ?? "").trim().toLowerCase();
   if (!word) return "";
-  return statusLabel(STATUS_WORDS[word] ?? "info", word);
+  return statusLabel(STATUS_WORDS[word] ?? "info", word.replaceAll("_", " "));
+}
+
+/** priority as glyph + text, never color alone. normal is silent. */
+export function priorityText(priority) {
+  const word = String(priority ?? "").trim().toLowerCase();
+  if (word === "high") return statusLabel("bad", "high priority");
+  if (word === "low") return statusLabel("reference", "low priority");
+  return "";
 }
 
 const asList = (data) => (Array.isArray(data) ? data : []);
@@ -202,9 +212,13 @@ function digestList(data, settings = {}) {
   const rows = asList(data).slice(0, limitOf(settings, 50));
   if (!rows.length) return emptyHtml(settings, "nothing to digest");
   const line = (r) => {
-    const meta = [r?.source, r?.time ?? r?.at, r?.status ? statusText(r.status) : ""].filter(Boolean).join(" · ");
+    const meta = [r?.source, r?.time ?? r?.at, r?.meta, r?.status ? statusText(r.status) : ""].filter(Boolean).join(" · ");
+    const rank = Number.isFinite(r?.rank) ? `${r.rank}. ` : "";
+    const title = r?.url
+      ? `<a class="dg-row-title" href="${esc(r.url)}" target="_blank" rel="noopener">${esc(rank + titleOf(r))}</a>`
+      : `<span class="dg-row-title">${esc(rank + titleOf(r))}</span>`;
     return `<li class="dg-row" ${searchAttrs(`${titleOf(r)} ${detailOf(r)} ${r?.source ?? ""}`)}>` +
-      `<span class="dg-row-title">${esc(titleOf(r))}</span>` +
+      title +
       (detailOf(r) ? `<span class="dg-row-detail">${esc(detailOf(r))}</span>` : "") +
       (meta ? `<span class="dg-row-meta">${esc(meta)}</span>` : "") + `</li>`;
   };
@@ -219,6 +233,221 @@ function digestList(data, settings = {}) {
   return [...groups.entries()].map(([source, group]) =>
     `<div class="dg-digest-group"><h3 class="dg-group-title">${esc(source)} (${group.length})</h3>` +
     `<ul class="dg-list dg-digest-list">${group.map(line).join("")}</ul></div>`).join("");
+}
+
+// ---- parity units (slice a): generic section shapes the host
+// dashboard's information architecture needs, named for what they
+// do, not for any one tenant. bespoke tenant forms of counter-hero
+// and multi-axis-series live in that tenant's overlay, delegating
+// to these generalized renders with tenant settings.
+
+const rowMeta = (r) => [r?.status ? statusText(r.status) : "", priorityText(r?.priority),
+  r?.tag ?? r?.area ?? "", r?.date ?? r?.due ?? ""].filter(Boolean).join(" · ");
+
+function groupedList(data, settings = {}) {
+  const rows = asList(data);
+  if (!rows.length) return emptyHtml(settings, "nothing here");
+  const perGroup = limitOf(settings, 5);
+  const groups = new Map();
+  for (const r of rows) {
+    const group = String(r?.group ?? r?.area ?? "items");
+    if (!groups.has(group)) groups.set(group, []);
+    groups.get(group).push(r);
+  }
+  return [...groups.entries()].map(([group, items]) => {
+    const shown = items.slice(0, perGroup);
+    const note = items.find((r) => r?.groupNote)?.groupNote;
+    const lines = shown.map((r) =>
+      `<li class="dg-row" ${searchAttrs(`${group} ${titleOf(r)} ${detailOf(r)} ${r?.status ?? ""}`)}>` +
+      `<span class="dg-row-title">${esc(titleOf(r))}</span>` +
+      (detailOf(r) ? `<span class="dg-row-detail">${esc(detailOf(r))}</span>` : "") +
+      (rowMeta(r) ? `<span class="dg-row-meta">${esc(rowMeta(r))}</span>` : "") + `</li>`).join("");
+    const more = items.length > shown.length
+      ? `<p class="dg-row-meta">${esc(statusLabel("reference", `${items.length - shown.length} more in ${group}`))}</p>` : "";
+    return `<div class="dg-digest-group"><h3 class="dg-group-title">` +
+      `${esc(statusLabel("reference", group))} (${items.length} ${items.length === 1 ? "item" : "items"})</h3>` +
+      `<ul class="dg-list dg-grouped-list">${lines}</ul>${more}` +
+      (note ? `<p class="dg-row-detail">${esc(note)}</p>` : "") + `</div>`;
+  }).join("");
+}
+
+function workList(data, settings = {}) {
+  const rows = asList(data).slice(0, limitOf(settings, 20));
+  if (!rows.length) return emptyHtml(settings, "no work in motion");
+  const total = asList(data).length;
+  const lines = rows.map((r) => {
+    const note = r?.note ?? r?.stall;
+    const noteLabel = settings.noteLabel || (r?.stall ? "stalled" : "note");
+    return `<li class="dg-row" ${searchAttrs(`${titleOf(r)} ${detailOf(r)} ${r?.status ?? ""} ${r?.tag ?? r?.area ?? ""}`)}>` +
+      `<span class="dg-row-title">${esc(titleOf(r))}</span>` +
+      (detailOf(r) ? `<span class="dg-row-detail">${esc(detailOf(r))}</span>` : "") +
+      (note ? `<span class="dg-row-detail">${esc(statusLabel("warn", `${noteLabel}: ${note}`))}</span>` : "") +
+      (rowMeta(r) ? `<span class="dg-row-meta">${esc(rowMeta(r))}</span>` : "") + `</li>`;
+  }).join("");
+  const more = total > rows.length
+    ? `<p class="dg-row-meta">${esc(statusLabel("reference", `${total - rows.length} more`))}</p>` : "";
+  return `<ul class="dg-list dg-work-list">${lines}</ul>${more}`;
+}
+
+function upcomingList(data, settings = {}) {
+  const rows = asList(data).slice(0, limitOf(settings, 20));
+  if (!rows.length) return emptyHtml(settings, "nothing coming up");
+  const lines = rows.map((r) => {
+    const when = r?.when ?? [r?.date, r?.time].filter(Boolean).join(" ") ??
+      [r?.start, r?.end].filter(Boolean).join(" – ");
+    const legs = asList(r?.legs).map((leg) =>
+      `<span class="dg-row-detail">${esc(statusLabel(
+        leg?.status === "unverified" ? "warn" : "reference",
+        `${leg?.label ?? "leg"}: ${leg?.text ?? ""}`))}</span>`).join("");
+    return `<li class="dg-row" ${searchAttrs(`${titleOf(r)} ${detailOf(r)} ${when}`)}>` +
+      (when ? `<span class="dg-row-meta">${esc(when)}</span>` : "") +
+      `<span class="dg-row-title">${esc(titleOf(r))}</span>` +
+      (r?.place ? `<span class="dg-row-detail">${esc(r.place)}</span>` : "") +
+      (detailOf(r) ? `<span class="dg-row-detail">${esc(detailOf(r))}</span>` : "") +
+      legs +
+      (r?.fallback ? `<span class="dg-row-detail">${esc(statusLabel("info", `fallback: ${r.fallback}`))}</span>` : "") +
+      `</li>`;
+  }).join("");
+  return `<ul class="dg-list dg-upcoming-list">${lines}</ul>`;
+}
+
+function chipRow(data, settings = {}) {
+  const rows = asList(data);
+  if (!rows.length) return emptyHtml(settings, "nothing here");
+  const shown = rows.slice(0, limitOf(settings, 8));
+  const chips = shown.map((r) => {
+    const label = typeof r === "string" ? r : (r?.label ?? titleOf(r));
+    return `<span class="dg-pill" ${searchAttrs(label)}>${esc(statusLabel("reference", label))}</span>`;
+  }).join("");
+  const more = rows.length > shown.length
+    ? `<span class="dg-pill">${esc(statusLabel("info", `+ ${rows.length - shown.length} more`))}</span>` : "";
+  return `<div class="dg-chip-row">${chips}${more}</div>`;
+}
+
+/** generalized counter hero: one headline number with its label,
+ * an optional secondary counter line, and a detail line. the
+ * producer computes the value (e.g. days since a start date);
+ * the unit only renders declared data. missing value is ◆ no
+ * data, never a silent zero. */
+function counterHero(data, settings = {}) {
+  const record = data && typeof data === "object" && !Array.isArray(data) ? data : {};
+  const label = settings.label || record.label || "count";
+  if (!Number.isFinite(record.value))
+    return `<div class="dg-hero" ${searchAttrs(label)}><span class="dg-hero-value">${esc(statusLabel("warn", "no data"))}</span>` +
+      `<span class="dg-hero-label">${esc(label)}</span></div>`;
+  const secondary = record.secondary ??
+    (Number.isFinite(record.secondaryValue)
+      ? `${settings.secondaryLabel || record.secondaryLabel || "also"} ${record.secondaryValue}` : "");
+  return `<div class="dg-hero" ${searchAttrs(`${label} ${record.value} ${secondary}`)}>` +
+    `<span class="dg-hero-value">${esc(record.value)}</span>` +
+    `<span class="dg-hero-label">${esc(label)}</span>` +
+    (secondary ? `<span class="dg-hero-secondary">${esc(statusLabel("info", secondary))}</span>` : "") +
+    (record.detail ? `<span class="dg-row-detail">${esc(record.detail)}</span>` : "") +
+    (record.status ? `<span class="dg-row-meta">${esc(statusText(record.status))}</span>` : "") +
+    `</div>`;
+}
+
+/** generalized multi-axis series: repeated check-in records, each
+ * scoring some of several declared axes on one scale. axes carry
+ * glyph + label + polarity in settings (tenant taxonomy is data,
+ * not code). positive axes plot in the top half, negative in the
+ * bottom, both 0 at the split to max at the edge. a missing score
+ * is a gap, never a zero: lines break, chips read —. axes are
+ * told apart by glyph, label, and dash pattern, never color alone. */
+const AXIS_DASHES = ["", "7 3", "2 3", "11 3 2 3", "4 2 1 2", "9 4", "3 3 9 3", "1 3"];
+function multiAxisSeries(data, settings = {}) {
+  const axes = asList(settings.axes).filter((a) => a && a.key && a.label);
+  if (!axes.length) return emptyHtml(settings, "no axes declared");
+  const max = Number.isFinite(settings.max) && settings.max > 0 ? settings.max : 10;
+  const entries = asList(data).slice(-limitOf(settings, 30));
+  if (!entries.length) return emptyHtml(settings, "no check-ins yet");
+  const valueOf = (entry, axis) => {
+    const v = entry?.values?.[axis.key];
+    return Number.isFinite(v) ? v : null;
+  };
+  const latest = axes.map((axis) => {
+    let found = null;
+    for (const entry of entries) {
+      const v = valueOf(entry, axis);
+      if (v !== null) found = { v, date: entry?.date ?? "" };
+    }
+    return found;
+  });
+  const chips = axes.map((axis, i) => {
+    const glyph = axis.glyph || "▸";
+    const shown = latest[i] ? `${latest[i].v} / ${max}` : "— / " + max;
+    return `<span class="dg-pill" ${searchAttrs(`${axis.label} ${shown}`)}>${esc(glyph)} ${esc(axis.label)} ${esc(shown)}</span>`;
+  }).join("");
+  const pos = axes.filter((a) => a.polarity !== "neg");
+  const neg = axes.filter((a) => a.polarity === "neg");
+  const width = 640, halfH = 110, splitY = pos.length && neg.length ? halfH + 14 : halfH;
+  const height = (pos.length && neg.length ? halfH * 2 + 28 : halfH) + 22;
+  const x = (i) => entries.length === 1 ? width / 2 : 36 + (i / (entries.length - 1)) * (width - 48);
+  const yFor = (axis, v) => axis.polarity === "neg"
+    ? splitY + 14 + (v / max) * (halfH - 20)
+    : splitY - (v / max) * (halfH - 20);
+  let svg = `<svg viewBox="0 0 ${width} ${height}" width="100%" role="img" ` +
+    `aria-label="${esc(axes.map((a, i) => `${a.label} latest ${latest[i] ? latest[i].v : "no data"}`).join(", "))}" ` +
+    `preserveAspectRatio="xMinYMin meet">`;
+  for (const v of [0, max / 2, max]) {
+    if (pos.length) svg += `<text x="30" y="${yFor(pos[0], v) + 4}" class="dg-svg-label" text-anchor="end">${esc(v)}</text>` +
+      `<line x1="36" y1="${yFor(pos[0], v)}" x2="${width - 12}" y2="${yFor(pos[0], v)}" stroke="currentColor" stroke-opacity=".25"></line>`;
+    if (neg.length) svg += `<text x="30" y="${yFor(neg[0], v) + 4}" class="dg-svg-label" text-anchor="end">${esc(v)}</text>` +
+      `<line x1="36" y1="${yFor(neg[0], v)}" x2="${width - 12}" y2="${yFor(neg[0], v)}" stroke="currentColor" stroke-opacity=".25"></line>`;
+  }
+  svg += `<line x1="36" y1="${splitY}" x2="${width - 12}" y2="${splitY}" stroke="currentColor"></line>`;
+  axes.forEach((axis, axisIndex) => {
+    const dash = AXIS_DASHES[axisIndex % AXIS_DASHES.length];
+    let run = [];
+    const flush = () => {
+      if (run.length > 1)
+        svg += `<polyline points="${run.map((p) => `${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ")}" fill="none" ` +
+          `stroke="currentColor" stroke-width="2"${dash ? ` stroke-dasharray="${dash}"` : ""}></polyline>`;
+      run = [];
+    };
+    entries.forEach((entry, i) => {
+      const v = valueOf(entry, axis);
+      if (v === null) { flush(); return; }
+      run.push([x(i), yFor(axis, Math.max(0, Math.min(max, v)))]);
+    });
+    flush();
+    entries.forEach((entry, i) => {
+      const v = valueOf(entry, axis);
+      if (v === null) return;
+      svg += `<text x="${x(i).toFixed(1)}" y="${yFor(axis, Math.max(0, Math.min(max, v))).toFixed(1)}" ` +
+        `class="dg-svg-label" text-anchor="middle"><title>${esc(axis.label)} ${esc(v)} · ${esc(entry?.date ?? "")}</title>${esc(axis.glyph || "▸")}</text>`;
+    });
+  });
+  const firstDate = entries[0]?.date ?? "", lastDate = entries[entries.length - 1]?.date ?? "";
+  svg += `<text x="36" y="${height - 4}" class="dg-svg-label">${esc(firstDate)}</text>` +
+    `<text x="${width - 12}" y="${height - 4}" class="dg-svg-label" text-anchor="end">${esc(lastDate)}</text></svg>`;
+  const statLine = (label, fn) => {
+    const half = (list) => list.map((axis) => {
+      const vals = entries.map((e) => valueOf(e, axis)).filter((v) => v !== null);
+      return vals.length ? `${axis.label} ${fn(vals)}` : "";
+    }).filter(Boolean).join(" · ");
+    const parts = [half(neg), half(pos)].filter(Boolean);
+    return parts.length ? `${label} — ${parts.join(" / ")}` : "";
+  };
+  const avg = statLine("averages", (vals) => (vals.reduce((a, b) => a + b, 0) / vals.length).toFixed(1));
+  const high = statLine("highest", (vals) => String(Math.max(...vals)));
+  const recentCount = Number.isFinite(settings.recent) ? Math.max(0, Math.floor(settings.recent)) : 5;
+  const recent = entries.slice(-recentCount).reverse().map((entry) => {
+    const scored = axes.map((axis) => {
+      const v = valueOf(entry, axis);
+      return v === null ? "" : `${axis.glyph || "▸"} ${axis.label} ${v}`;
+    }).filter(Boolean).join(" · ");
+    return `<li class="dg-row" ${searchAttrs(`${entry?.date ?? ""} ${scored}`)}>` +
+      `<span class="dg-row-meta">${esc(entry?.date ?? "")}${entry?.time ? ` ${esc(entry.time)}` : ""}</span>` +
+      `<span class="dg-row-detail">${esc(scored || "no scores")}</span>` +
+      (entry?.detail ? `<span class="dg-row-detail">${esc(entry.detail)}</span>` : "") + `</li>`;
+  }).join("");
+  return `<figure class="dg-multi-axis"><div class="dg-chip-row">${chips}</div>${svg}` +
+    (avg ? `<figcaption class="dg-row-meta">${esc(avg)}</figcaption>` : "") +
+    (high ? `<figcaption class="dg-row-meta">${esc(high)}</figcaption>` : "") +
+    `<figcaption class="dg-row-meta">${esc(statusLabel("reference",
+      `${entries.length} check-ins · gaps are unscored, never zero · axes told apart by glyph, label, and dash`))}</figcaption>` +
+    (recent ? `<ul class="dg-list">${recent}</ul>` : "") + `</figure>`;
 }
 
 const commonSettings = {
@@ -315,7 +544,7 @@ export const globalRegistry = {
     id: "digest-list",
     purpose: "read-only summary lines grouped by source, with timestamps — things that happened",
     when: "digests, activity, notifications already summarised; nothing here is actionable",
-    how: "records {title, detail?, source?, time?, status?}; groupBySource:false flattens; no checkbox, by design",
+    how: "records {title, detail?, source?, time?, status?, url?, rank?, meta?}; url makes the title a link; groupBySource:false flattens; no checkbox, by design",
     shadow: "tasks in digest clothing (that is task-list); ungrouped wall of lines from mixed sources",
     dataShape: "list-of-records",
     settings: {
@@ -324,6 +553,88 @@ export const globalRegistry = {
       groupBySource: { type: "boolean", default: true, label: "group lines by source" },
     },
     render: digestList,
+  },
+  "grouped-list": {
+    id: "grouped-list",
+    purpose: "rows grouped under named headings with counts in the open; status and priority as glyph + text",
+    when: "tracked things split by area or owner — one unit per attention split (needs you / still on the board), groups inside",
+    how: "records {title, detail?, status?, priority?, date?, group, groupNote?}; limit is rows shown per group, remainder counted as +N more",
+    shadow: "checkbox tasks (that is task-list); color-alone area tones; silently truncated groups",
+    dataShape: "list-of-records",
+    settings: {
+      limit: { type: "number", default: 5, label: "rows shown per group" },
+      emptyText: commonSettings.emptyText,
+    },
+    render: groupedList,
+  },
+  "work-list": {
+    id: "work-list",
+    purpose: "ongoing things with states: title, where it stands, glyph+text status/priority, tag, date, stall note",
+    when: "projects in motion and other work whose state matters more than checking it off",
+    how: "records {title, detail?, status?, priority?, tag?/area?, date?, note?/stall?}; noteLabel renames the note line; remainder counted",
+    shadow: "catalog browsing (that is catalog-reader); stall hidden in prose; color-alone state",
+    dataShape: "list-of-records",
+    settings: {
+      limit: { type: "number", default: 20, label: "max rows" },
+      emptyText: commonSettings.emptyText,
+      noteLabel: { type: "string", default: "", label: "note line label" },
+    },
+    render: workList,
+  },
+  "upcoming": {
+    id: "upcoming",
+    purpose: "timestamped rows in time order, with optional place, legs, and fallback — things about to happen",
+    when: "agenda, trips with there/back legs, anything where when and how-to-get-there are the point",
+    how: "records {title, when?/date+time/start+end, detail?, place?, legs?: [{label, text, status?}], fallback?}; unverified legs say so in words",
+    shadow: "calendar grid cosplay; unverified times shown as fact; legs flattened into prose",
+    dataShape: "list-of-records",
+    settings: {
+      limit: { type: "number", default: 20, label: "max rows" },
+      emptyText: commonSettings.emptyText,
+    },
+    render: upcomingList,
+  },
+  "chip-row": {
+    id: "chip-row",
+    purpose: "a wrapping row of small labelled chips with the remainder counted",
+    when: "at-a-glance facts, archive counts, short label sets that are read, not worked",
+    how: "records are strings or {label}; limit chips shown, rest as + N more; every chip is glyph + text",
+    shadow: "filter pills that filter nothing (shell chrome owns counts); color-alone chips",
+    dataShape: "list-of-records",
+    settings: {
+      limit: { type: "number", default: 8, label: "chips shown" },
+      emptyText: commonSettings.emptyText,
+    },
+    render: chipRow,
+  },
+  "counter-hero": {
+    id: "counter-hero",
+    purpose: "one headline counter with its label, optional secondary counter, and detail line",
+    when: "a streak or running total that anchors the page; the producer computes the value from its own start point",
+    how: "record {value, label?, secondary?/secondaryValue+secondaryLabel?, detail?, status?}; missing value renders ◆ no data",
+    shadow: "bare number without a name; fake zero for missing data; tenant-specific wording baked into the global unit",
+    dataShape: "record",
+    settings: {
+      label: { type: "string", default: "", label: "counter label" },
+      secondaryLabel: { type: "string", default: "", label: "secondary counter label" },
+    },
+    render: counterHero,
+  },
+  "multi-axis-series": {
+    id: "multi-axis-series",
+    purpose: "repeated check-ins scoring several declared axes on one scale; paired polarities split around one axis line",
+    when: "multi-dimension tracking over time where axes are tenant taxonomy declared in settings, not code",
+    how: "records {date, time?, values: {axisKey: number|null}, detail?}; settings.axes [{key, label, glyph, polarity}], max, limit entries, recent rows; null is a gap, never zero",
+    shadow: "color-alone series; null plotted as zero; axis taxonomy hardcoded for one tenant",
+    dataShape: "list-of-records",
+    settings: {
+      axes: { type: "array", default: [], label: "axes [{key,label,glyph,polarity}]" },
+      max: { type: "number", default: 10, label: "scale maximum" },
+      limit: { type: "number", default: 30, label: "check-ins charted" },
+      recent: { type: "number", default: 5, label: "recent check-ins listed" },
+      emptyText: commonSettings.emptyText,
+    },
+    render: multiAxisSeries,
   },
 };
 

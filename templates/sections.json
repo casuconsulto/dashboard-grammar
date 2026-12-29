@@ -1,0 +1,115 @@
+{
+  "name": "sections",
+  "panes": [
+    {
+      "id": "today",
+      "label": "today",
+      "units": [
+        {
+          "binding": "counter:streak",
+          "component": "counter-hero",
+          "id": "streak-hero",
+          "settings": {
+            "label": "days on streak"
+          },
+          "shape": "record",
+          "title": "streak"
+        },
+        {
+          "binding": "checkins:axes",
+          "component": "multi-axis-series",
+          "id": "checkins",
+          "settings": {
+            "axes": [
+              {
+                "glyph": "◆",
+                "key": "axis-a",
+                "label": "axis a",
+                "polarity": "neg"
+              },
+              {
+                "glyph": "●",
+                "key": "axis-b",
+                "label": "axis b",
+                "polarity": "pos"
+              }
+            ],
+            "limit": 30,
+            "max": 10,
+            "recent": 5
+          },
+          "shape": "list-of-records",
+          "title": "check-ins"
+        },
+        {
+          "binding": "groups:needs-you",
+          "component": "grouped-list",
+          "id": "needs-you",
+          "settings": {
+            "limit": 5
+          },
+          "shape": "list-of-records",
+          "title": "needs you"
+        },
+        {
+          "binding": "groups:still-on-board",
+          "component": "grouped-list",
+          "id": "still-on-board",
+          "settings": {
+            "limit": 5
+          },
+          "shape": "list-of-records",
+          "title": "still on the board"
+        },
+        {
+          "binding": "basics:today",
+          "component": "chip-row",
+          "id": "at-a-glance",
+          "settings": {
+            "limit": 5
+          },
+          "shape": "list-of-records",
+          "title": "today at a glance"
+        },
+        {
+          "binding": "agenda:coming-up",
+          "component": "upcoming",
+          "id": "coming-up",
+          "settings": {
+            "limit": 10
+          },
+          "shape": "list-of-records",
+          "title": "coming up"
+        },
+        {
+          "binding": "projects:in-motion",
+          "component": "work-list",
+          "id": "projects",
+          "settings": {
+            "limit": 5,
+            "noteLabel": "stalled"
+          },
+          "shape": "list-of-records",
+          "title": "projects in motion"
+        },
+        {
+          "binding": "digest:stories",
+          "component": "digest-list",
+          "id": "digest-stories",
+          "settings": {
+            "groupBySource": true,
+            "limit": 20
+          },
+          "shape": "list-of-records",
+          "title": "daily digest"
+        }
+      ]
+    }
+  ],
+  "shell": {
+    "banner": true,
+    "search": true
+  },
+  "title": "sections",
+  "version": 1
+}
