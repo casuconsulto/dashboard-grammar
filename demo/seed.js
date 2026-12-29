@@ -134,6 +134,8 @@ export const PARITY_BINDINGS = {
     source: "tenant repo list with latest commit per repo" },
   "digest:edition": { shape: "record", fields: "date, overview, editions[{stories,projects}], archive",
     source: "daily digest editions with archive chips" },
+  "blog:dailies": { shape: "list-of-records", fields: "title, detail, source, time, url",
+    source: "tacitus daily blog entries, public blog api kind=daily" },
 };
 
 const SYNTHETIC_AXES = [
@@ -173,6 +175,7 @@ export function ozParityDoc() {
   add("projects", "work-list", "projects in motion", "projects:in-motion", { limit: 5, noteLabel: "stalled" });
   add("repos", "digest-list", "repos", "repos:all", { groupBySource: false, layout: "repo", limit: 20 });
   add("digest", "digest-edition", "daily tech digest", "digest:edition", {});
+  add("dailies", "digest-list", "dailies", "blog:dailies", { groupBySource: false, limit: 7 });
   doc = setSettings(doc, "checkins", { recent: 5 });
   return validateGrammarDoc(doc, { registry: globalRegistry, overlay: ozOverlay });
 }
@@ -258,6 +261,12 @@ export function ozParityData() {
     "digest:archive": [
       { label: "2027-01-02 · 2 stories · 1 project" },
       { label: "2027-01-01 · 3 stories · 0 projects" },
+    ],
+    "blog:dailies": [
+      { title: "synthetic daily entry one", detail: "invented daily summary", source: "tacitus",
+        time: "2027-01-03", url: "https://example.invalid/daily-one" },
+      { title: "synthetic daily entry two", detail: "invented daily summary two", source: "tacitus",
+        time: "2027-01-02", url: "https://example.invalid/daily-two" },
     ],
   };
 }

@@ -63,7 +63,9 @@ const PAYLOAD = {
 
 describe("content types + providers registry", () => {
   test("parity bindings + affect/crossword are versioned content types", () => {
-    expect(Object.keys(CONTENT_TYPES).length).toBe(17);
+    expect(Object.keys(CONTENT_TYPES).length).toBe(18);
+    expect(CONTENT_TYPES["blog:dailies"].scope).toBe("public");
+    expect(providerForBinding("blog:dailies", "public").id).toBe("blog-api");
     expect(CONTENT_TYPES["affect:readout"].scope).toBe("authed");
     expect(CONTENT_TYPES["crossword:today"].scope).toBe("public");
     for (const p of Object.values(PROVIDERS)) {
@@ -127,6 +129,13 @@ describe("binding validation + resolution", () => {
     const scopes = [];
     let fail = false;
     const fetchImpl = async (url) => {
+      if (String(url).includes("blog/posts.json")) {
+        if (fail) throw new Error("upstream down");
+        return new Response(JSON.stringify({ posts: [
+          { slug: "2026-12-28-x", title: "daily x", date: "2026-12-28", author: "tacitus", kind: "daily", body: "daily body" },
+          { slug: "topic-y", title: "topic y", date: "2026-12-27", author: "oz", kind: "topic", body: "topic body" },
+        ] }), { headers: { "content-type": "application/json" } });
+      }
       scopes.push(new URL(url).searchParams.get("scope"));
       if (fail) throw new Error("upstream down");
       return new Response(JSON.stringify({ ok: true, meta: { scope: scopes.at(-1) }, data: PAYLOAD }),
@@ -136,6 +145,8 @@ describe("binding validation + resolution", () => {
     const pub = await resolveBindings(instance, ozProdDoc(),
       { audience: "public", env, fetchImpl, now: Date.now() });
     expect(scopes).toEqual(["public"]); // authed provider never fetched
+    expect(pub.data["blog:dailies"].map((r) => r.title)).toEqual(["daily x"]);
+    expect(pub.data["blog:dailies"][0].url).toContain("/posts/2026-12-28-x/");
     expect(pub.data["affect:readout"]).toBeUndefined();
     expect(JSON.stringify(pub.data)).not.toContain("secret-request-text");
     // expire cache, break upstream: last-good returns stale-marked

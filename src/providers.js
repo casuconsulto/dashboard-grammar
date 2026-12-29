@@ -66,9 +66,12 @@ export const CONTENT_TYPES = {
   "crossword:today": { version: 1, shape: "record", scope: "public",
     fields: ["grid", "across", "down"],
     source: "deterministic daily word-square rotation" },
+  "blog:dailies": { version: 1, shape: "list-of-records", scope: "public",
+    fields: ["title", "detail", "source", "time", "url"],
+    source: "tacitus daily blog entries, public blog api kind=daily" },
 };
 
-const PARITY_BINDINGS = Object.keys(CONTENT_TYPES);
+const PARITY_BINDINGS = Object.keys(CONTENT_TYPES).filter((b) => b !== "blog:dailies");
 const PUBLIC_BINDINGS = PARITY_BINDINGS.filter((b) => CONTENT_TYPES[b].scope === "public");
 
 export const PROVIDERS = {
@@ -108,6 +111,16 @@ export const PROVIDERS = {
     failure: "stale-marked",
     provenance: "existing dashboard api producer-feed, scope=authed (full shaping incl. affect/request/dispatch/travel notes)",
   },
+  "blog-api": {
+    id: "blog-api",
+    produces: ["blog:dailies"],
+    paramsSchema: { feedUrl: { type: "string", label: "blog posts json url (non-secret)" } },
+    authClass: "none",
+    scope: "public",
+    ttlMs: 5 * 60 * 1000,
+    failure: "stale-marked",
+    provenance: "public blog api posts.json, kind=daily entries only, no credentials",
+  },
 };
 
 export const PROVIDER_STATES = ["unconfigured", "needs-credentials", "ready", "degraded", "revoked"];
@@ -124,6 +137,7 @@ export function isLocalBinding(binding) {
 export function providerForBinding(binding, audience = "authed") {
   if (isLocalBinding(binding)) return PROVIDERS["local-tasks"];
   if (!CONTENT_TYPES[binding]) return null;
+  if (binding === "blog:dailies") return PROVIDERS["blog-api"];
   if (audience === "public") {
     return CONTENT_TYPES[binding].scope === "public"
       ? PROVIDERS["dashboard-feed-public"] : null;
@@ -183,8 +197,9 @@ export function validateBindings(instance, doc, env = process.env) {
     if (isLocalBinding(binding)) continue;
     if (!CONTENT_TYPES[binding]) {
       throw new Error(`unit "${unit.id}": unknown binding "${binding}" — no provider produces it ` +
-        `(known content types: ${PARITY_BINDINGS.join(", ")}; local: ${LOCAL_PREFIXES.join(" ")})`);
+        `(known content types: ${Object.keys(CONTENT_TYPES).join(", ")}; local: ${LOCAL_PREFIXES.join(" ")})`);
     }
+    if (binding === "blog:dailies") continue; // public blog api, auth none, always ready
     const provider = PROVIDERS["dashboard-feed-authed"];
     const st = providerState(instance, provider.id, env);
     if (st.state !== "ready" && st.state !== "degraded") {
@@ -526,6 +541,14 @@ export function _clearProviderCache() {
 }
 
 async function fetchFeed(instance, provider, st, { env, fetchImpl }) {
+  if (provider.id === "blog-api") {
+    const url = st.config.feedUrl || env.BLOG_POSTS_URL || "https://api.casuconsulto.click/blog/posts.json";
+    const res = await fetchImpl(url, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(8000) });
+    if (!res.ok) throw new Error(`blog api -> ${res.status}`);
+    const body = await res.json();
+    if (!body || !Array.isArray(body.posts)) throw new Error("blog api bad payload");
+    return body;
+  }
   const feedUrl = st.config.feedUrl || env.DASHBOARD_PRODUCER_URL ||
     "http://127.0.0.1:8145/api/dashboard/producer-feed";
   const scope = provider.scope === "public" ? "public" : "authed";
@@ -612,7 +635,14 @@ export async function resolveBindings(instance, doc, {
         body = await fetchFeed(instance, provider, st, { env, fetchImpl });
         payloadCache.set(cacheKey, { body, fetchedAt: now });
       }
-      const mapped = mapDashboardPayload(body.data, { audience, now: new Date(now) });
+      const mapped = providerId === "blog-api"
+        ? { "blog:dailies": (Array.isArray(body.posts) ? body.posts : [])
+            .filter((p) => p && p.kind === "daily")
+            .slice(0, 7)
+            .map((p) => ({ title: p.title || "untitled", detail: String(p.body || "").split("\n")[0].slice(0, 220),
+              source: p.author || "tacitus", time: p.date || "",
+              url: `https://blog.casuconsulto.click/posts/${p.slug || ""}/` })) }
+        : mapDashboardPayload(body.data, { audience, now: new Date(now) });
       for (const b of providerBindings) {
         let value = mapped[b];
         if (audience === "public") value = scrubPublic(value);

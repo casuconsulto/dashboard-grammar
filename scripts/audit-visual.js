@@ -145,8 +145,11 @@ export async function runVisualAudit({ outDir = new URL("../audit-visual/", impo
   mkdirSync(outDir, { recursive: true });
   const store = new Store();
   await provisionOzProd(store, { passcode: "audit-passcode-1234" });
-  const fetchImpl = async () => new Response(
-    JSON.stringify({ ok: true, data: PAYLOAD }),
+  const fetchImpl = async (url) => new Response(
+    JSON.stringify(String(url).includes("blog/posts.json")
+      ? { posts: [{ slug: "2027-01-03-synthetic", title: "synthetic daily entry", date: "2027-01-03",
+          author: "tacitus", kind: "daily", body: "invented daily summary for audit" }] }
+      : { ok: true, data: PAYLOAD }),
     { headers: { "content-type": "application/json" } });
   const app = await createApp({
     store, fetchImpl,

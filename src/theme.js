@@ -938,8 +938,9 @@ const HUB_FRAGMENT_CSS = `
 }
 @media (max-width:700px){
 § .dg-grouped{grid-template-columns:minmax(0,1fr)}
-§ .dg-readout{grid-template-columns:repeat(2,minmax(0,1fr))}
+§ .dg-chip-row.dg-readout{grid-template-columns:repeat(2,minmax(0,1fr))}
 § .dg-readout-value{font-size:1.8rem}
+§ .dg-readout-label{overflow-wrap:anywhere;letter-spacing:.02em;font-size:.72rem}
 § .dg-banner{flex-direction:column;align-items:flex-start}
 § .dg-banner .dg-pill{width:auto}
 § .dg-hero-secondary{margin-left:0}
@@ -1085,8 +1086,8 @@ ${scope}{--theme-background:var(--dg-paper);--theme-surface:var(--dg-card);--the
 ${scope} #casuMount{margin-top:4px}
 @media (max-width:640px){
 ${scope} main{padding:0 12px 22px}
-${scope} .topbar{gap:6px;justify-content:stretch}
-${scope} .topbar .btn{flex:1 1 0;padding:0 6px;font-size:12px;gap:5px;justify-content:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-height:44px}
+${scope} .topbar{gap:6px;justify-content:stretch;flex-wrap:wrap}
+${scope} .topbar .btn{flex:1 1 30%;padding:0 8px;font-size:12px;gap:5px;justify-content:center;white-space:normal;overflow:visible;text-overflow:clip;min-height:44px;text-align:center}
 ${scope} .intro{flex-wrap:nowrap;gap:12px}
 ${scope} .intro-copy{flex:1 1 0}
 ${scope} h1{font-size:27px}
@@ -1122,7 +1123,7 @@ export function selectorHeadHtml() {
 
 export function petHtml() {
   return `<figure class="dash-pet"><canvas data-casu-pet data-cols="44" width="264" height="264" data-pet-battery tabindex="0" role="img" aria-label="tacitus, the pet — a sentient ascii smudge"></canvas><figcaption data-pet-caption>tacitus. he changes with the theme.</figcaption></figure>
-<script src="/pet.js" defer></script><script>addEventListener("load",function(){for(var kv of [["chaseMode","off"],["scrollFollow",false]])document.dispatchEvent(new CustomEvent("casu:component-setting",{detail:{component:"pet",key:kv[0],value:kv[1]}}))})</script>`;
+<script src="/pet.js" defer></script><script>(function(){function pin(){for(var kv of [["chaseMode","off"],["scrollFollow",false]])document.dispatchEvent(new CustomEvent("casu:component-setting",{detail:{component:"pet",key:kv[0],value:kv[1]}}));if(matchMedia("(max-width:640px)").matches){var c=document.querySelector("[data-casu-pet]");if(c&&c.style.position==="fixed"){c.style.setProperty("position","static","important");c.style.removeProperty("left");c.style.removeProperty("top");c.style.removeProperty("transform");c.style.removeProperty("z-index")}}}addEventListener("load",pin);setInterval(pin,1500)})()</script>`;
 }
 
 export function selectorSheetHtml() {

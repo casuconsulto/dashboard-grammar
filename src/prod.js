@@ -138,8 +138,19 @@ export function applyOzProdStyle(store) {
       }
     }
   }
+  let addedDailies = false;
+  const allUnits = (doc.panes || []).flatMap((p) => p.units || []);
+  if (!allUnits.some((u) => u.id === "dailies")) {
+    const pane = (doc.panes || [])[0];
+    if (pane) {
+      pane.units = pane.units || [];
+      pane.units.push({ id: "dailies", component: "digest-list", title: "dailies",
+        binding: "blog:dailies", settings: { groupBySource: false, limit: 7 } });
+      addedDailies = true;
+    }
+  }
   validateGrammarDoc(doc, { registry: globalRegistry, overlay: ozOverlay });
-  const changed = before.theme !== "hub" || before.title !== doc.title || renamed || removedAffect;
+  const changed = before.theme !== "hub" || before.title !== doc.title || renamed || removedAffect || addedDailies;
   if (changed) {
     instance.grammarDoc = doc;
     instance.audit = instance.audit || [];

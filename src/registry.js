@@ -513,7 +513,9 @@ function multiAxisSeries(data, settings = {}) {
     return v === null ? "" : `${axis.glyph || "▸"} ${axis.label} ${v}`;
   }).filter(Boolean).join(" · ");
   const dayId = (entry) => `day-${entry?.date ?? ""}`;
-  const lastDays = entries.slice(-recentCount);
+  // all-null process-only records stay in the check-in count and
+  // chart gaps, but never render as empty "no scores" day rows.
+  const lastDays = entries.filter((e) => scoredStr(e)).slice(-recentCount);
   const dayCards = lastDays.map((entry) => {
     const pems = entry?.pems && typeof entry.pems === "object" ? entry.pems : {};
     const pemsRows = ["Physical", "Emotional", "Mental", "Spiritual"].map((k) =>
@@ -550,7 +552,7 @@ function multiAxisSeries(data, settings = {}) {
     Array.from({ length: 7 }, (_, i) => {
       const d = new Date(endMs - (6 - i) * 86400000);
       const iso = d.toISOString().slice(0, 10);
-      const entry = [...entries].reverse().find((e) => e?.date === iso);
+      const entry = [...entries].reverse().find((e) => e?.date === iso && scoredStr(e));
       const dep = entry ? valueOf(entry, axes.find((a) => a.key === "depression") || axes[0]) : null;
       const label = entry ? (scoredStr(entry) || "no scores") : "no check-in";
       return `<a class="dg-week-day" href="#day-${iso}" data-week-day="${iso}">` +

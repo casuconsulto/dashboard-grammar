@@ -31,7 +31,7 @@ describe("parity doc construction", () => {
     expect(unitsOf(doc).map((u) => u.id)).toEqual([
       "streak-hero", "checkins", "needs-you", "still-on-board", "at-a-glance",
       "for-you", "coming-up", "shared", "travel", "projects", "repos",
-      "digest",
+      "digest", "dailies",
     ]);
     // declared bindings cover the doc exactly — no undocumented source,
     // no documented source the doc does not use.
@@ -230,7 +230,7 @@ describe("oz parity defects dec 29", () => {
     expect(html).toContain('stroke="#a4e8b0"');
     expect(html).not.toContain("no scores");
   });
-  test("day cards include unscored entries as no scores (original parity)", () => {
+  test("day cards exclude all-null no-scores entries, count retained (oz dec 29)", () => {
     const axes = [{ key: "a", label: "axis a", glyph: "◆", polarity: "neg" }];
     const html = renderComponent("multi-axis-series", [
       { date: "2027-01-01", values: { a: 5 } },
@@ -238,7 +238,8 @@ describe("oz parity defects dec 29", () => {
       { date: "2027-01-02", values: {} },
     ], { axes, max: 10, recent: 5 });
     expect(html).toContain("2027-01-01");
-    expect(html).toContain("no scores");
+    expect(html).not.toContain("no scores");
+    expect(html).toContain("3 check-ins");
   });
   test("entry rows open detail only when taskId present (authed wiring)", () => {
     const authed = renderComponent("grouped-list", [
