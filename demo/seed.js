@@ -40,7 +40,7 @@ function unit(component, title, binding, settings) {
   return u;
 }
 
-function demoDoc() {
+export function demoDoc() {
   return {
     version: 1,
     name: "demo",
@@ -299,12 +299,13 @@ const OZ_ROWS = [
   ["done", "done", "normal", null, "example finished item", "", ""],
 ];
 
-export async function seedDemo(store) {
+export async function seedDemo(store, { demoPasscode = null, includeOz = true } = {}) {
   const summary = {};
 
   if (!store.getByUsername(DEMO_CREDENTIALS.demo.username)) {
     const { instance, instanceKeyRaw, agentPrivateKeyJwk } = await provisionInstance(store, {
-      ...DEMO_CREDENTIALS.demo,
+      username: DEMO_CREDENTIALS.demo.username,
+      passcode: demoPasscode || DEMO_CREDENTIALS.demo.passcode,
       encrypted: true,
       publicView: false,
       generateAgentKey: true,
@@ -322,7 +323,7 @@ export async function seedDemo(store) {
     store.save();
     summary.demo = {
       username: instance.username,
-      passcode: DEMO_CREDENTIALS.demo.passcode,
+      passcode: demoPasscode || DEMO_CREDENTIALS.demo.passcode,
       instanceId: instance.id,
       encrypted: true,
       taskCount: instance.tasks.length,
@@ -331,7 +332,7 @@ export async function seedDemo(store) {
     };
   }
 
-  if (!store.getByUsername(DEMO_CREDENTIALS.oz.username)) {
+  if (includeOz && !store.getByUsername(DEMO_CREDENTIALS.oz.username)) {
     const { instance } = await provisionInstance(store, {
       ...DEMO_CREDENTIALS.oz,
       encrypted: false,
@@ -368,4 +369,20 @@ if (import.meta.main) {
   console.log(`seeded demo store at ${storePath}`);
   console.log(JSON.stringify(summary, null, 2));
   console.log(`run: STORE_PATH=${storePath} bun src/server.js`);
+}
+
+/** synthetic data for the demo doc bindings, same shapes the server
+ * producer emits — used by the static fallback so it renders from the
+ * same renderer + data as the live demo. */
+export function demoData() {
+  const rows = DEMO_ROWS.map(([group, status, priority, due, title, body]) =>
+    ({ group, status, priority, due, title, detail: body, summary: body, body, source: group }));
+  const byGroup = (g) => rows.filter((r) => r.group === g);
+  return {
+    "counts:open": { value: rows.filter((r) => r.status !== "done").length, label: "open items", status: "ok" },
+    "tasks:tasks": byGroup("tasks"),
+    "catalog:projects": byGroup("projects"),
+    "series:week": [...new Set(rows.map((r) => r.group))].map((g) => ({ label: g, value: byGroup(g).length })),
+    "tasks:records": byGroup("records"),
+  };
 }

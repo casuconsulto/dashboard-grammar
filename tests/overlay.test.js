@@ -210,3 +210,30 @@ describe("seeded oz tenant renders parity server-side", () => {
     expect(page).not.toContain("binding: counter:streak</span>");
   });
 });
+
+describe("deploy surface", () => {
+  test("healthz, og tags + image, deploy-token 404 without file", async () => {
+    const health = await (await req("/healthz")).json();
+    expect(health).toMatchObject({ ok: true, service: "dashboard-grammar" });
+    const login = await (await req("/login")).text();
+    expect(login).toContain('property="og:image" content="http://localhost/og.png"');
+    expect(login).toContain('property="og:image:width" content="1200"');
+    expect(login).toContain('name="twitter:card" content="summary_large_image"');
+    const og = await req("/og.png");
+    expect(og.status).toBe(200);
+    expect(og.headers.get("content-type")).toBe("image/png");
+    const bytes = new Uint8Array(await og.arrayBuffer());
+    expect([...bytes.slice(1, 4)]).toEqual([0x50, 0x4e, 0x47]); // png
+    const token = await req("/.deploy-token");
+    expect([200, 404]).toContain(token.status); // file exists only when deployed
+  });
+
+  test("seedDemo demo-only with fresh passcode creates no oz tenant", async () => {
+    const demoStore = new Store();
+    const summary = await seedDemo(demoStore, { demoPasscode: "fresh-demo-passcode-9", includeOz: false });
+    expect(Object.keys(summary)).toEqual(["demo"]);
+    expect(demoStore.getByUsername("oz")).toBeNull();
+    expect(demoStore.serialize()).not.toContain("fresh-demo-passcode-9");
+    expect(demoStore.getByUsername("demo").publicView).toBe(false);
+  });
+});

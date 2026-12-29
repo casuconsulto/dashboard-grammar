@@ -63,7 +63,9 @@ import {
 
 const SESSION_COOKIE = "dg_session";
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
-const DEFAULT_DOCS_PATH = new URL("../../casu/kb/dashboard-grammar-support.md", import.meta.url).pathname;
+const DEFAULT_DOCS_PATH = process.env.SUPPORT_DOCS_PATH ||
+  new URL("../../casu/kb/dashboard-grammar-support.md", import.meta.url).pathname;
+const OG_IMAGE_PATH = new URL("../assets/og.png", import.meta.url).pathname;
 
 const BUILTIN_DOCS = `# dashboard grammar support (built-in minimal)
 
@@ -807,11 +809,32 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
     @media (min-width:640px){main{padding:24px}}
   `;
 
-  function loginPage(error = "") {
+  function ogHead(origin, title, description) {
+    const base = origin || "";
+    return `<meta name="description" content="${escapeHtml(description)}">
+<meta property="og:type" content="website">
+<meta property="og:url" content="${escapeHtml(base)}/">
+<meta property="og:site_name" content="dashboard grammar">
+<meta property="og:title" content="${escapeHtml(title)}">
+<meta property="og:description" content="${escapeHtml(description)}">
+<meta property="og:image" content="${escapeHtml(base)}/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="dashboard grammar — a dashboard is a document, units in a row">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="${escapeHtml(title)}">
+<meta name="twitter:description" content="${escapeHtml(description)}">
+<meta name="twitter:image" content="${escapeHtml(base)}/og.png">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%23111'/%3E%3Ctext x='2' y='12' fill='%237dff9a' font-size='11'%3E%E2%96%B8%3C/text%3E%3C/svg%3E">`;
+  }
+
+  function loginPage(error = "", origin = "") {
     return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>dashboard login</title><style>${css}</style></head>
+<title>dashboard grammar — login</title>
+${ogHead(origin, "dashboard grammar", "a dashboard is a document: units, builder, templates, mcp, split-field encryption. synthetic demo.")}
+<style>${css}</style></head>
 <body><main>
 <h1>dashboard</h1>
 ${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
@@ -968,14 +991,16 @@ document.getElementById("passkey").addEventListener("click", async () => {
     return fallbackRender(instance, tasks);
   }
 
-  async function dashboardPage(actor) {
+  async function dashboardPage(actor, origin = "") {
     const instance = actor.instance;
     const tasks = await listTasks(actor);
     const rendered = await renderSection(instance, tasks);
     return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${escapeHtml(instance.username)} dashboard</title><style>${css}</style></head>
+<title>${escapeHtml(instance.username)} dashboard</title>
+${ogHead(origin, "dashboard grammar", "a dashboard is a document: units, builder, templates, mcp, split-field encryption.")}
+<style>${css}</style></head>
 <body><main>
 <h1>${escapeHtml(instance.username)} dashboard</h1>
 <p>
@@ -1338,14 +1363,16 @@ refreshTasks(); refreshBuilder(); refreshTokens(); refreshPasskeys(); refreshAud
 </main></body></html>`;
   }
 
-  async function publicPage(instance) {
+  async function publicPage(instance, origin = "") {
     const tasks = await Promise.all(instance.tasks.map((row) =>
       presentTask(instance, row, { includeCipher: false })));
     const rendered = await renderSection(instance, tasks);
     return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${escapeHtml(instance.username)} dashboard</title><style>${css}</style></head>
+<title>${escapeHtml(instance.username)} dashboard</title>
+${ogHead(origin, "dashboard grammar", "a dashboard is a document: units, builder, templates, mcp, split-field encryption.")}
+<style>${css}</style></head>
 <body><main>
 <h1>${escapeHtml(instance.username)} dashboard</h1>
 <p><span class="chip">◎ public view</span>
@@ -1362,7 +1389,23 @@ ${rendered}
     const method = req.method.toUpperCase();
 
     try {
-      if (path === "/login" && method === "GET") return html(loginPage());
+      if (path === "/healthz" && method === "GET") {
+        return json({ ok: true, service: "dashboard-grammar", version: "1.0.0",
+          grammarCorePresent: core.present, instances: store.listInstances().length });
+      }
+      if (path === "/.deploy-token" && method === "GET") {
+        const tokenPath = process.env.DEPLOY_TOKEN_FILE ||
+          new URL("../.deploy-token", import.meta.url).pathname;
+        if (!existsSync(tokenPath)) return new Response("no deploy token", { status: 404 });
+        return new Response(readFileSync(tokenPath, "utf8"),
+          { headers: { "content-type": "text/plain", "cache-control": "no-store" } });
+      }
+      if ((path === "/og.png" || path === "/og-image.png") && method === "GET") {
+        if (!existsSync(OG_IMAGE_PATH)) return new Response("no og image", { status: 404 });
+        return new Response(readFileSync(OG_IMAGE_PATH),
+          { headers: { "content-type": "image/png", "cache-control": "public, max-age=86400" } });
+      }
+      if (path === "/login" && method === "GET") return html(loginPage("", url.origin));
 
       if (path === "/login" && method === "POST") {
         const body = await readBody(req);
@@ -1383,7 +1426,7 @@ ${rendered}
           if ((req.headers.get("content-type") || "").includes("application/json")) {
             return json({ error: "wrong username or passcode" }, 401);
           }
-          return html(loginPage("wrong username or passcode"), 401);
+          return html(loginPage("wrong username or passcode", url.origin), 401);
         }
         loginFails.delete(username.toLowerCase());
         let instanceKeyRaw = null;
@@ -1618,13 +1661,13 @@ ${rendered}
 <style>${css}</style></head><body><main><h1>not public</h1>
 <p>this dashboard does not have a public view turned on.</p></main></body></html>`, 404);
         }
-        return html(await publicPage(instance));
+        return html(await publicPage(instance, url.origin));
       }
 
       if (path === "/" && method === "GET") {
         const actor = await resolveActor(req);
-        if (!actor || actor.kind !== "session") return html(loginPage());
-        return html(await dashboardPage(actor));
+        if (!actor || actor.kind !== "session") return html(loginPage("", url.origin));
+        return html(await dashboardPage(actor, url.origin));
       }
 
       // everything below needs an actor
@@ -1945,6 +1988,17 @@ if (import.meta.main) {
       console.log("agent private key jwk — shown once, store it outside this host:");
       console.log(JSON.stringify(agentPrivateKeyJwk));
     }
+  } else if (args[0] === "seed-demo") {
+    // public demo provisioning: synthetic demo tenant only, passcode from
+    // DEMO_PASSCODE env (never printed, verifier-only at rest). no oz
+    // tenant on a public surface.
+    const passcode = process.env.DEMO_PASSCODE;
+    if (!passcode) { console.error("usage: DEMO_PASSCODE=... bun src/server.js seed-demo"); process.exit(1); }
+    const { seedDemo } = await import("../demo/seed.js");
+    const seeded = await seedDemo(store, { demoPasscode: passcode, includeOz: false });
+    console.log("demo tenant seeded:", JSON.stringify(
+      Object.fromEntries(Object.entries(seeded).map(([k, v]) =>
+        [k, { username: v.username, instanceId: v.instanceId, taskCount: v.taskCount }])), null, 2));
   } else {
     if (process.env.DEMO_SEED === "1" && store.listInstances().length === 0) {
       const { seedDemo } = await import("../demo/seed.js");
@@ -1953,7 +2007,8 @@ if (import.meta.main) {
     }
     const app = await createApp({ store, rpId: process.env.PASSKEY_RP_ID || null, origin: process.env.PASSKEY_ORIGIN || null });
     const port = Number(process.env.PORT || 8787);
-    Bun.serve({ port, fetch: app.fetch });
-    console.log(`dashboard grammar listening on http://localhost:${port} (store: ${storePath}, grammar core present: ${app.core.present})`);
+    const hostname = process.env.HOST || "127.0.0.1";
+    Bun.serve({ port, hostname, fetch: app.fetch });
+    console.log(`dashboard grammar listening on http://${hostname}:${port} (store: ${storePath}, grammar core present: ${app.core.present})`);
   }
 }
