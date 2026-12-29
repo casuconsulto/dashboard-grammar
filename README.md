@@ -13,8 +13,13 @@ caddy path-split: `/api/dashboard/*` + `/assets/*` + exact `/view`
 still go to host-router :8145 (existing dashboard api + old public
 shell contract); everything else goes to the grammar. the synthetic
 demo preview stays at
-https://dashboard-grammar.preview.casuconsulto.click (`:8155`, demo
-tenant only, public view off). Joe is not provisioned.
+https://dashboard-grammar.preview.casuconsulto.click (`:8155`).
+canonical rolled back to old dash 2026-12-29 (parity not signed
+off); preview now also carries oz tenant (live producer feed,
+hub theme, public view OFF, login-only) for parity signoff
+against his own data — `provision-oz-preview`, auth bridge +
+bootstrap verifier, preview env assembled by driver same token
+sources as canonical. Joe is not provisioned.
 
 repo: https://github.com/casuconsulto/dashboard-grammar
 registry: `casu registry get dashboard-grammar` (record in
@@ -289,9 +294,9 @@ honest gaps, not parity claims:
   order, not actual timestamp, and does not break lines on long
   time gaps; latest chips, averages/highest, and recent entries
   carry the numbers.
-- canonical flip done 2026-12-29 (above). the public preview
-  carries the synthetic demo tenant only — no oz tenant, no real
-  data; `/view/demo` and `/view/joe` 404 on canonical.
+- canonical flip done 2026-12-29 (above). preview carries demo + oz signoff tenant (live data login-only,
+  `/view/oz` 404 on preview); `/view/demo` and `/view/joe` 404
+  on canonical.
 
 tests: `bun test tests/parity.test.js` — doc construction via
 builder ops, overlay required + shadow refusal, binding coverage,

@@ -78,3 +78,13 @@ known remaining: theme cookie persistence is domain-scoped
 (.casuconsulto.click) so localhost audit reload shows hub; verify on
 preview host. oz device passkey enrollment owed. preview external
 host 404 through vm egress proxy at rollback check — verify live.
+
+## oz signoff tenant on preview (2026-12-29 ~02:40 cst)
+
+preview demo-only blocked signoff (cannot verify parity against
+synthetic). oz tenant provisioned on preview host: live producer
+feed authed scope, hub theme, parity layout, public view OFF
+(`/view/oz` 404), username oz, existing passcode via auth bridge
++ bootstrap verifier. counts matched canonical aggregates
+(items 20, projects 17, repos 45, cadpems 64, agenda 5+8,
+travel 3). canonical stays old dash, no flip without signoff.
