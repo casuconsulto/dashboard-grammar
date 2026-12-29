@@ -223,7 +223,7 @@ describe("prod app: bridge, builder split, public view, dispatch", () => {
     res = await req("/", { cookie, headers: { "x-forwarded-proto": "https", "x-forwarded-host": "dashboard.casuconsulto.click" } });
     const dash = await res.text();
     expect(dash).toContain("days sober");
-    expect(dash).toContain("affect (shadow)");
+    expect(dash).not.toContain("affect (shadow)");
     expect(dash).toContain("dispatch-form");
     expect(dash).not.toContain("mint token");
     expect(dash).toContain('content="https://dashboard.casuconsulto.click/og.png"');

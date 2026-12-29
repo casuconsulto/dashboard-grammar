@@ -348,7 +348,7 @@ export const HUB_THEME = {
   },
   layout: {
     railUnits: ["for-you", "coming-up", "shared", "crossword"],
-    wideUnits: ["travel", "projects", "repos", "digest", "digest-edition", "digest-stories", "digest-projects", "digest-archive", "affect"],
+    wideUnits: ["travel", "projects", "repos", "digest", "digest-edition", "digest-stories", "digest-projects", "digest-archive"],
     bannerAfterUnits: ["streak-hero", "checkins"],
   },
   chrome: {

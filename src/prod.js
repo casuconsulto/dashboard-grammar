@@ -5,8 +5,10 @@
 // tests prove); prod differs in exactly three declared ways:
 // 1. check-ins axes carry the real battery taxonomy (glyph + label +
 //    polarity per axis; tenant taxonomy is settings data, not code).
-// 2. affect (authed-only) + crossword units are added so nothing the
-//    canonical dashboard shows regresses in the flip.
+// 2. crossword unit is added so nothing the canonical dashboard
+//    shows regresses in the flip. affect is tacitus-internal state
+//    (oz 2026-12-29: "thats a thing about you") — producer may carry
+//    the authed field, oz's dash never renders it.
 // 3. visual parity: shell.theme "hub" (the site language — halftone,
 //    hard shadows, gohu, pet, catalogue selector) and the dashboard
 //    title oz's page carries. style is part of the grammar contract;
@@ -42,13 +44,6 @@ export function ozProdDoc() {
       if (unit.id === "checkins") unit.title = "the battery";
   doc = setSettings(doc, "checkins", { axes: OZ_AXES, max: 10, limit: 60, recent: 5 });
   doc = setSettings(doc, "streak-hero", { label: "days sober" });
-  doc = addUnit(doc, "today", {
-    id: "affect", component: "record-card", title: "affect (shadow)",
-    binding: "affect:readout",
-    settings: { fields: ["available", "mode", "stale", "generatedAt",
-      "uncertainty", "friction", "staleness", "load", "momentum",
-      "agreement", "crossings", "rules", "note", "detail"] },
-  });
   doc = addUnit(doc, "today", {
     id: "crossword", component: "crossword", title: "a small pause",
     binding: "crossword:today", settings: {},
@@ -129,13 +124,18 @@ export function applyOzProdStyle(store) {
   doc.title = "oz's muse dash";
   doc.shell = { ...(doc.shell || {}), theme: "hub" };
   let renamed = false;
-  for (const pane of doc.panes || [])
+  let removedAffect = false;
+  for (const pane of doc.panes || []) {
+    const beforeUnits = (pane.units || []).length;
+    pane.units = (pane.units || []).filter((unit) => unit.id !== "affect");
+    if (pane.units.length !== beforeUnits) removedAffect = true;
     for (const unit of pane.units || [])
       if (unit.id === "checkins" && unit.title !== "the battery") {
         unit.title = "the battery"; renamed = true;
       }
+  }
   validateGrammarDoc(doc, { registry: globalRegistry, overlay: ozOverlay });
-  const changed = before.theme !== "hub" || before.title !== doc.title || renamed;
+  const changed = before.theme !== "hub" || before.title !== doc.title || renamed || removedAffect;
   if (changed) {
     instance.grammarDoc = doc;
     instance.audit = instance.audit || [];
