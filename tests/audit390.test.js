@@ -1,6 +1,6 @@
 // dashboard grammar: rendered 390px audit as a test.
-// headless chrome, login + demo dashboard/builder + oz parity
-// dashboard/builder at 390 wide: overflow 0, status glyph+text,
+// headless chrome, login + demo dashboard + builder + oz parity
+// dashboard + builder + public /view/oz at 390 wide: overflow 0,
 // autocomplete never off. skips (named) when no chrome binary exists;
 // scripts/audit-390.js is the same audit as a cli.
 
@@ -13,7 +13,8 @@ describe("390px rendered audit", () => {
   test.skipIf(!chromeBin)("login/dash/builder overflow 0 at 390, glyph+text status", async () => {
     const result = await runAudit({ chromeBin });
     expect(result.pages.map((p) => p.name)).toEqual([
-      "login", "demo dashboard+builder", "oz parity dashboard+builder",
+      "login", "demo dashboard", "demo builder",
+      "oz parity dashboard", "oz parity builder", "public view oz",
     ]);
     for (const page of result.pages) {
       expect(page.innerWidth).toBe(390);

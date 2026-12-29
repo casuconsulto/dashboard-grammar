@@ -105,7 +105,9 @@ describe("overlay through builder/rest/mcp", () => {
 
     const page = await (await req("/", { cookie })).text();
     expect(page).toContain('data-component="fern:fern-counter"');
-    expect(page).toContain("overlay components");
+    expect(page).not.toContain("overlay components"); // builder split: dashboard stays clean
+    const builder = await (await req("/builder", { cookie })).text();
+    expect(builder).toContain("overlay components");
   });
 
   test("another tenant cannot use or see fern's overlay component", async () => {
