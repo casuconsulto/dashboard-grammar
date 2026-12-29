@@ -84,16 +84,16 @@ export function ozAuthBridge() {
   };
 }
 
-/** provision the canonical oz tenant into a fresh store. passcode is the
- * local bootstrap verifier (generated, held out of band); oz's existing
+/** provision the oz tenant into a fresh store. passcode is the local
+ * bootstrap verifier (generated, held out of band); oz's existing
  * passcode also works through the auth bridge. */
-export async function provisionOzProd(store, { passcode } = {}) {
+export async function provisionOz(store, { passcode, publicView } = {}) {
   if (!passcode) throw new Error("bootstrap passcode is required");
   const { instance } = await provisionInstance(store, {
     username: "oz",
     passcode,
     encrypted: false,
-    publicView: true,
+    publicView: Boolean(publicView),
     grammarDoc: ozProdDoc(),
     overlay: ozOverlay,
   });
@@ -101,6 +101,17 @@ export async function provisionOzProd(store, { passcode } = {}) {
   instance.authBridge = ozAuthBridge();
   store.save();
   return instance;
+}
+
+export async function provisionOzProd(store, { passcode } = {}) {
+  return provisionOz(store, { passcode, publicView: true });
+}
+
+/** preview-host oz tenant for parity signoff against live data
+ * (2026-12-29): same doc/providers/auth bridge as canonical, public
+ * view OFF — live data on preview is login-only. */
+export async function provisionOzPreview(store, { passcode } = {}) {
+  return provisionOz(store, { passcode, publicView: false });
 }
 
 /** apply the prod visual style to an already-provisioned oz tenant

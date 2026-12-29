@@ -3428,6 +3428,15 @@ if (import.meta.main) {
     const { provisionOzProd } = await import("./prod.js");
     const instance = await provisionOzProd(store, { passcode });
     console.log(`provisioned oz (${instance.id}) unencrypted publicView=true units=${instance.grammarDoc.panes[0].units.length}`);
+  } else if (args[0] === "provision-oz-preview") {
+    // preview-host oz tenant for parity signoff vs live data: same
+    // doc/providers/auth bridge, public view OFF (login-only).
+    const passcode = process.env.BOOTSTRAP_PASSCODE;
+    if (!passcode) { console.error("usage: BOOTSTRAP_PASSCODE=... bun src/server.js provision-oz-preview"); process.exit(1); }
+    if (store.getByUsername("oz")) { console.log("oz already provisioned; leaving store untouched"); process.exit(0); }
+    const { provisionOzPreview } = await import("./prod.js");
+    const instance = await provisionOzPreview(store, { passcode });
+    console.log(`provisioned oz (${instance.id}) unencrypted publicView=false units=${instance.grammarDoc.panes[0].units.length}`);
   } else if (args[0] === "apply-oz-prod-style") {
     // visual parity for the already-provisioned canonical oz tenant:
     // shell.theme hub + page title, idempotent, audited. run with the

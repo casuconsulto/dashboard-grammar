@@ -11,7 +11,7 @@ import {
   CONTENT_TYPES, PROVIDERS, mapDashboardPayload, providerForBinding,
   resolveBindings, scrubPublic, validateBindings, _clearProviderCache,
 } from "../src/providers.js";
-import { ozProdDoc, provisionOzProd } from "../src/prod.js";
+import { ozProdDoc, provisionOzProd, provisionOzPreview } from "../src/prod.js";
 
 const PAYLOAD = {
   profile: { name: "oz", dateLabel: "Tuesday" },
@@ -146,6 +146,20 @@ describe("binding validation + resolution", () => {
     expect(later.meta["groups:needs-you"].stale).toBe(true);
     expect(later.meta["groups:needs-you"].error).toContain("last-good");
     _clearProviderCache();
+  });
+});
+
+describe("preview oz tenant (parity signoff vs live data)", () => {
+  test("same doc/providers/bridge, public view off, hub theme", async () => {
+    const store = new Store();
+    const instance = await provisionOzPreview(store, { passcode: "bootstrap-pass-1" });
+    expect(instance.username).toBe("oz");
+    expect(instance.publicView).toBe(false);
+    expect(instance.encrypted).toBe(false);
+    expect(instance.grammarDoc.shell.theme).toBe("hub");
+    expect(instance.providers["dashboard-feed-authed"].state).toBe("ready");
+    expect(instance.authBridge.enabled).toBe(true);
+    expect(instance.tasks.length).toBe(0);
   });
 });
 
