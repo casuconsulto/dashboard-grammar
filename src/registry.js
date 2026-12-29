@@ -254,7 +254,7 @@ function groupedList(data, settings = {}) {
     if (!groups.has(group)) groups.set(group, []);
     groups.get(group).push(r);
   }
-  return [...groups.entries()].map(([group, items]) => {
+  return `<div class="dg-grouped">` + [...groups.entries()].map(([group, items]) => {
     const shown = items.slice(0, perGroup);
     const note = items.find((r) => r?.groupNote)?.groupNote;
     const lines = shown.map((r) =>
@@ -268,7 +268,7 @@ function groupedList(data, settings = {}) {
       `${esc(statusLabel("reference", group))} (${items.length} ${items.length === 1 ? "item" : "items"})</h3>` +
       `<ul class="dg-list dg-grouped-list">${lines}</ul>${more}` +
       (note ? `<p class="dg-row-detail">${esc(note)}</p>` : "") + `</div>`;
-  }).join("");
+  }).join("") + `</div>`;
 }
 
 function workList(data, settings = {}) {
@@ -341,7 +341,7 @@ function counterHero(data, settings = {}) {
   return `<div class="dg-hero" ${searchAttrs(`${label} ${record.value} ${secondary}`)}>` +
     `<span class="dg-hero-value">${esc(record.value)}</span>` +
     `<span class="dg-hero-label">${esc(label)}</span>` +
-    (secondary ? `<span class="dg-hero-secondary">${esc(statusLabel("info", secondary))}</span>` : "") +
+    (secondary ? `<span class="dg-hero-secondary">${esc(secondary)}</span>` : "") +
     (record.detail ? `<span class="dg-row-detail">${esc(record.detail)}</span>` : "") +
     (record.status ? `<span class="dg-row-meta">${esc(statusText(record.status))}</span>` : "") +
     `</div>`;
@@ -373,10 +373,17 @@ function multiAxisSeries(data, settings = {}) {
     }
     return found;
   });
+  // readout cells: big value over glyph + label + scale, the
+  // battery readout form. glyph and label stay in the text, so the
+  // cell reads without colour; hub structure styles the cells as a
+  // 4-wide readout grid, default structure as pills in a row.
   const chips = axes.map((axis, i) => {
     const glyph = axis.glyph || "▸";
-    const shown = latest[i] ? `${latest[i].v} / ${max}` : "— / " + max;
-    return `<span class="dg-pill" ${searchAttrs(`${axis.label} ${shown}`)}>${esc(glyph)} ${esc(axis.label)} ${esc(shown)}</span>`;
+    const value = latest[i] ? String(latest[i].v) : "—";
+    const shown = `${value} / ${max}`;
+    return `<span class="dg-pill dg-readout-cell" data-axis="${esc(axis.key)}" data-polarity="${esc(axis.polarity || "pos")}" ${searchAttrs(`${axis.label} ${shown}`)}>` +
+      `<b class="dg-readout-value">${esc(value)}</b>` +
+      `<span class="dg-readout-label">${esc(glyph)} ${esc(axis.label)} / ${esc(max)}</span></span>`;
   }).join("");
   const pos = axes.filter((a) => a.polarity !== "neg");
   const neg = axes.filter((a) => a.polarity === "neg");
@@ -442,7 +449,7 @@ function multiAxisSeries(data, settings = {}) {
       `<span class="dg-row-detail">${esc(scored || "no scores")}</span>` +
       (entry?.detail ? `<span class="dg-row-detail">${esc(entry.detail)}</span>` : "") + `</li>`;
   }).join("");
-  return `<figure class="dg-multi-axis"><div class="dg-chip-row">${chips}</div>${svg}` +
+  return `<figure class="dg-multi-axis"><div class="dg-chip-row dg-readout">${chips}</div>${svg}` +
     (avg ? `<figcaption class="dg-row-meta">${esc(avg)}</figcaption>` : "") +
     (high ? `<figcaption class="dg-row-meta">${esc(high)}</figcaption>` : "") +
     `<figcaption class="dg-row-meta">${esc(statusLabel("reference",

@@ -21,7 +21,11 @@
 //     "version": 1,
 //     "name": "today",               // slug, stable id of the doc
 //     "title": "today",              // lowercase display title
-//     "shell": { "banner": true, "search": true },   // optional
+//     "shell": { "banner": true, "search": true,
+//                "theme": "hub" },   // optional; visual style is part
+//                                   // of the contract: a built-in name
+//                                   // ("default" | "hub") or an inline
+//                                   // theme definition (src/theme.js)
 //     "panes": [
 //       { "id": "needs-you", "label": "needs you", "units": [
 //         { "id": "needs-you-list",        // unique across the doc
@@ -53,6 +57,8 @@
 // merged with shadow refusal before validation, so an unknown
 // component error always lists the full known set.
 
+import { resolveTheme, ThemeError } from "./theme.js";
+
 /** primitive data shapes inside the contract. nothing else. */
 export const SHAPES = ["list-of-records", "series", "count", "record"];
 export const DATA_SHAPES = SHAPES;
@@ -77,7 +83,7 @@ const BINDING = /^[a-z0-9][a-z0-9:_./-]*$/;
 const DOC_KEYS = ["version", "name", "title", "shell", "panes"];
 const PANE_KEYS = ["id", "label", "units"];
 const UNIT_KEYS = ["id", "component", "shape", "binding", "title", "settings"];
-const SHELL_KEYS = ["banner", "search"];
+const SHELL_KEYS = ["banner", "search", "theme"];
 const SETTING_TYPES = ["string", "number", "boolean", "array", "object"];
 
 const isPlainObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -233,11 +239,23 @@ export function validateGrammarDoc(doc, registryArg) {
   if (typeof doc.title !== "string" || !doc.title.trim())
     fail("doc.title", "doc needs a lowercase display title", "e.g. \"title\": \"today\"");
   if (doc.shell !== undefined) {
-    if (!isPlainObject(doc.shell)) fail("doc.shell", "shell must be an object {banner?, search?}");
+    if (!isPlainObject(doc.shell)) fail("doc.shell", "shell must be an object {banner?, search?, theme?}");
     checkKeys(doc.shell, SHELL_KEYS, "doc.shell");
-    for (const key of SHELL_KEYS)
+    for (const key of ["banner", "search"])
       if (doc.shell[key] !== undefined && typeof doc.shell[key] !== "boolean")
         fail(`doc.shell.${key}`, `shell.${key} must be true or false`);
+    if (doc.shell.theme !== undefined) {
+      // visual style is grammar: a built-in name or a versioned
+      // theme definition, validated by src/theme.js. unknown theme
+      // names, tokens, and types fail loud (or resolve through a
+      // declared fallback with a warning at render).
+      try {
+        resolveTheme(doc.shell.theme);
+      } catch (err) {
+        if (err instanceof ThemeError) throw new GrammarError(err.message);
+        throw err;
+      }
+    }
   }
   if (!Array.isArray(doc.panes))
     fail("doc.panes", "panes must be an array (possibly one empty pane, as in the blank template)");

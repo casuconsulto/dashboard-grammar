@@ -55,7 +55,7 @@ const PROBE = `(() => {
     }
   }
   const glyphText = /^[○◐●■▽▲◆◇▸▣□◎◉⚿✓✕⌛▦]/;
-  const chips = [...document.querySelectorAll(".chip, .dg-pill, .dg-hero-secondary")]
+  const chips = [...document.querySelectorAll(".chip, .dg-pill")]
     .map((el) => (el.textContent || "").trim()).filter(Boolean);
   const statusWords = /\\b(open|doing|done|blocked|high|normal|low|encrypted|unencrypted|public view|need attention|nothing blocked|items|active|revoked|expired)\\b/;
   const colorAlone = chips.filter((t) => statusWords.test(t) && !glyphText.test(t) && !/\\(\\d+\\)/.test(t));
@@ -147,7 +147,13 @@ export async function runAudit({ chromeBin = findChrome() } = {}) {
   const store = new Store();
   await seedDemo(store);
   const oz = store.getByUsername("oz");
-  if (oz) oz.publicView = true; // audit-only: exercise /view/oz at 390px
+  if (oz) {
+    oz.publicView = true; // audit-only: exercise /view/oz at 390px
+    // audit the hub visual structure (prod style), not just default:
+    // rail/wide layout, readout cells, pet, selector sheet chrome.
+    oz.grammarDoc.title = "oz's muse dash";
+    oz.grammarDoc.shell = { ...(oz.grammarDoc.shell || {}), theme: "hub" };
+  }
   const app = await createApp({ store });
   const server = Bun.serve({ port: 0, fetch: app.fetch });
   const base = `http://127.0.0.1:${server.port}`;

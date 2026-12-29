@@ -8,10 +8,16 @@
 //   component's declared shape. a missing binding renders a
 //   glyph+text "no data" unit instead of throwing the page away;
 //   data in the wrong shape fails loud (that is a producer bug).
-// - shell chrome: banner with counts derived from the data (items,
-//   needs-attention), pane pills/tab bar, search input. rows carry
-//   data-search attrs so a host search can filter without knowing
-//   component internals.
+// - shell chrome: banner (attn/calm) with counts derived from the
+//   data (items, needs-attention), status filter pills, pane
+//   tab bar, toggle search. rows carry data-search attrs so a host
+//   search can filter without knowing component internals.
+// - visual style is grammar: shell.theme (built-in name or theme
+//   definition, src/theme.js) scopes the fragment root
+//   .dg-theme-<name>, emits the theme's token vars + component
+//   bindings + structure css, and lays units out main/rail/wide
+//   when the definition declares layout columns. default structure
+//   is the neutral look; hub structure is the host site language.
 // - status is glyph + text everywhere, never color alone.
 // - mobile-first: fragment css is scoped under .dg, fluid widths,
 //   wrapping tab bars, svg scales — no horizontal overflow at 390px.
@@ -24,6 +30,7 @@
 
 import { esc, validateGrammarDoc, GrammarError } from "./grammar.js";
 import { globalRegistry, mergeOverlay, statusLabel, statusText } from "./registry.js";
+import { resolveTheme, themeFragmentCss } from "./theme.js";
 
 const ATTENTION = new Set(["blocked", "failed", "error", "down", "overdue", "warn", "warning", "stale", "needs_you", "stalled"]);
 
@@ -87,7 +94,18 @@ function deriveCounts(doc, registryMap, dataByBinding) {
   return { items, attention, missing, statusPills };
 }
 
-function renderUnit(unit, registryMap, dataByBinding) {
+// icon-square glyph per component (decorative; title text carries
+// the meaning) and tone cycle for the square ground.
+const UNIT_GLYPHS = {
+  "task-list": "✓", "catalog-reader": "▦", "count-card": "#",
+  "series-chart": "∿", "record-card": "▣", "unit-tabs": "▥",
+  "digest-list": "▸", "grouped-list": "▦", "work-list": "▤",
+  "upcoming": "◷", "chip-row": "✦", "counter-hero": "♥",
+  "multi-axis-series": "♥",
+};
+const UNIT_TONES = ["tone-blue", "tone-green", "tone-peach", "tone-purple"];
+
+function renderUnit(unit, registryMap, dataByBinding, index = 0) {
   const entry = registryMap[unit.component];
   const title = unit.title || unit.settings?.label || unit.component.replaceAll("-", " ");
   const data = dataByBinding[unit.binding];
@@ -98,39 +116,59 @@ function renderUnit(unit, registryMap, dataByBinding) {
     checkDataShape(unit, entry, data);
     body = entry.render(data, unit.settings ?? {});
   }
+  const delegate = entry.delegate || unit.component;
+  const glyph = UNIT_GLYPHS[delegate] || UNIT_GLYPHS[unit.component] || "▸";
+  const count = Array.isArray(data) ? data.length : null;
+  const countLabel = count === null ? "" :
+    unit.component.includes("multi-axis") || delegate === "multi-axis-series"
+      ? `${count} check-ins`
+      : `${count} ${count === 1 ? "item" : "items"}`;
   return `<section class="dg-unit" data-unit="${esc(unit.id)}" data-component="${esc(unit.component)}" ` +
     `data-binding="${esc(unit.binding)}" aria-label="${esc(title)}">` +
-    `<h2 class="dg-unit-title">${esc(title)}</h2>${body}` +
+    `<div class="dg-unit-head"><span class="dg-isq ${UNIT_TONES[index % UNIT_TONES.length]}" aria-hidden="true">${esc(glyph)}</span>` +
+    `<h2 class="dg-unit-title">${esc(title)}</h2>` +
+    (countLabel ? `<span class="dg-unit-count">${esc(countLabel)}</span>` : "") +
+    `</div>${body}` +
     `<p class="dg-no-results" data-no-results hidden>${esc(statusLabel("bad", "no results for current search"))}</p></section>`;
 }
 
+// base fragment css, token-driven: every surface reads --dg-* vars
+// the theme layer emits on the root, with the neutral default look
+// as fallback. hub structure overrides live in src/theme.js.
 const CSS = `
-.dg{box-sizing:border-box;max-width:100%;overflow-wrap:anywhere;font:inherit}
+.dg{box-sizing:border-box;max-width:100%;overflow-wrap:anywhere;font:inherit;color:var(--dg-ink,inherit)}
 .dg *{box-sizing:border-box;max-width:100%}
-.dg-banner{display:flex;flex-wrap:wrap;gap:.4rem .8rem;align-items:baseline;padding:.6rem 0}
+.dg-banner{display:flex;flex-wrap:wrap;gap:.4rem .8rem;align-items:center;padding:.6rem 0}
 .dg-banner-title{font-size:1.25rem;margin:0}
-.dg-pill{border:1px solid currentColor;border-radius:999px;padding:.05rem .55rem;white-space:nowrap}
-.dg-search{width:100%;padding:.55rem .7rem;margin:.4rem 0 .8rem}
+.dg-pill{border:1px solid var(--dg-btn-line,currentColor);border-radius:var(--dg-radius-pill,999px);padding:.05rem .55rem;white-space:nowrap;background:transparent;color:inherit;font:inherit}
+button.dg-pill{cursor:pointer}
+button.dg-pill[aria-pressed="true"]{background:var(--dg-ink,#f2f2f2);color:var(--dg-paper,#111);font-weight:700}
+.dg-searchrow{display:flex;gap:.5rem;align-items:stretch;margin:.4rem 0 .8rem}
+.dg-search{flex:1 1 auto;min-width:0;padding:.55rem .7rem;border:1px solid var(--dg-btn-line,currentColor);border-radius:var(--dg-radius-control,8px);background:var(--dg-card,transparent);color:inherit;font:inherit}
+.dg-search-toggle{flex:none;width:2.75rem;min-height:2.25rem;margin-left:auto;border:1px solid var(--dg-btn-line,currentColor);border-radius:var(--dg-radius-control,8px);background:var(--dg-card,transparent);color:inherit;cursor:pointer}
 .dg-tabbar{display:flex;flex-wrap:wrap;gap:.35rem;margin:.5rem 0}
 .dg-tabbar button{padding:.45rem .8rem;cursor:pointer}
 .dg-tabbar button[aria-selected="true"]{font-weight:700;text-decoration:underline}
-.dg-unit{padding:.7rem 0;border-top:1px solid currentColor}
-.dg-unit-title{font-size:1rem;margin:0 0 .5rem}
+.dg-unit{padding:.7rem 0;border-top:1px solid var(--dg-line,currentColor)}
+.dg-unit-head{display:flex;align-items:center;gap:.6rem;margin:0 0 .5rem}
+.dg-isq{width:1.9rem;height:1.9rem;border-radius:.5rem;display:flex;align-items:center;justify-content:center;flex:none;border:1px solid var(--dg-line,currentColor);color:var(--dg-blue,inherit)}
+.dg-unit-title{font-size:1rem;margin:0}
+.dg-unit-count{margin-left:auto;font-size:.8rem;opacity:.75;white-space:nowrap}
 .dg-list{list-style:none;margin:0;padding:0}
-.dg-row{display:flex;flex-wrap:wrap;gap:.2rem .6rem;align-items:baseline;padding:.45rem 0;border-bottom:1px dotted currentColor}
+.dg-row{display:flex;flex-wrap:wrap;gap:.2rem .6rem;align-items:baseline;padding:.45rem 0;border-bottom:1px dotted var(--dg-line,currentColor)}
 .dg-row-title{font-weight:600}
 .dg-row-detail{flex:1 1 12rem;min-width:0}
 .dg-row-meta{opacity:.75;font-size:.85em}
 .dg-task{display:inline-flex;gap:.45rem;align-items:baseline;cursor:pointer}
 .dg-catalog{display:flex;flex-direction:column}
-.dg-catalog-row{display:flex;flex-wrap:wrap;gap:.2rem .6rem;text-align:left;padding:.55rem 0;background:none;border:0;border-bottom:1px dotted currentColor;cursor:pointer;font:inherit;color:inherit}
+.dg-catalog-row{display:flex;flex-wrap:wrap;gap:.2rem .6rem;text-align:left;padding:.55rem 0;background:none;border:0;border-bottom:1px dotted var(--dg-line,currentColor);cursor:pointer;font:inherit;color:inherit}
 .dg-count{display:flex;flex-wrap:wrap;gap:.2rem .7rem;align-items:baseline}
 .dg-count-value{font-size:1.8rem;font-weight:700}
 .dg-series{margin:0}
 .dg-series svg{display:block;height:auto}
 .dg-svg-label,.dg-svg-value{font-size:12px;fill:currentColor}
 .dg-record{margin:0}
-.dg-field{display:flex;flex-wrap:wrap;gap:.2rem .7rem;padding:.3rem 0;border-bottom:1px dotted currentColor}
+.dg-field{display:flex;flex-wrap:wrap;gap:.2rem .7rem;padding:.3rem 0;border-bottom:1px dotted var(--dg-line,currentColor)}
 .dg-field dt{font-weight:600;min-width:7rem}
 .dg-field dd{margin:0;flex:1 1 10rem;min-width:0}
 .dg-group-title{font-size:.95rem;margin:.7rem 0 .2rem}
@@ -139,21 +177,49 @@ const CSS = `
 .dg-hero{display:flex;flex-wrap:wrap;gap:.2rem .8rem;align-items:baseline}
 .dg-hero-value{font-size:2.6rem;font-weight:700;line-height:1}
 .dg-hero-label{font-size:1.05rem;font-weight:600}
-.dg-hero-secondary{border:1px solid currentColor;border-radius:999px;padding:.05rem .55rem;white-space:nowrap}
+.dg-hero-secondary{border:1px solid var(--dg-btn-line,currentColor);border-radius:var(--dg-radius-pill,999px);padding:.05rem .55rem;white-space:nowrap}
+.dg-readout-cell{display:inline-flex;gap:.45rem;align-items:baseline}
+.dg-readout-value{font-size:1.15rem}
 .dg-multi-axis{margin:0}
 .dg-multi-axis svg{display:block;height:auto}
 `.trim();
 
+/** lay a pane's units out per the theme definition: main column,
+ * rail column, and wide band below, when layout declares them;
+ * plain stacked otherwise. unit order inside each column is doc
+ * order; content and counts do not change with layout. */
+function renderPaneUnits(pane, registryMap, dataByBinding, definition) {
+  if (!pane.units.length)
+    return `<p class="dg-empty">${esc(statusLabel("reference", "no units yet — add one from the builder"))}</p>`;
+  const rendered = new Map(pane.units.map((unit, i) =>
+    [unit.id, renderUnit(unit, registryMap, dataByBinding, i)]));
+  const railIds = (definition.layout?.railUnits || []).filter((id) => rendered.has(id));
+  const wideIds = (definition.layout?.wideUnits || []).filter((id) => rendered.has(id));
+  if (!railIds.length && !wideIds.length)
+    return `<div class="dg-pane-plain">${pane.units.map((u) => rendered.get(u.id)).join("")}</div>`;
+  const placed = new Set([...railIds, ...wideIds]);
+  const mainIds = pane.units.map((u) => u.id).filter((id) => !placed.has(id));
+  const column = (ids) => ids.map((id) => rendered.get(id)).join("");
+  return `<div class="dg-layout"><div class="dg-main-col">${column(mainIds)}</div>` +
+    (railIds.length ? `<aside class="dg-rail" aria-label="rail">${column(railIds)}</aside>` : "") +
+    `</div>` +
+    (wideIds.length ? `<div class="dg-wide">${column(wideIds)}</div>` : "");
+}
+
 /** render a validated grammar doc to an html fragment.
- * overlay: tenant component map (merged, shadow refused) or omitted. */
+ * overlay: tenant component map (merged, shadow refused) or omitted.
+ * the fragment root carries .dg-theme-<name> and the theme css;
+ * page chrome (topbar, pet, selector) is the host page's job. */
 export function renderDashboard(doc, dataByBinding = {}, overlay) {
   const registryMap = mergeOverlay(globalRegistry, overlay);
   validateGrammarDoc(doc, registryMap);
   const shell = doc.shell ?? {};
+  const { definition, warnings } = resolveTheme(shell.theme);
   const counts = deriveCounts(doc, registryMap, dataByBinding);
 
   const banner = shell.banner === false ? "" :
-    `<header class="dg-banner"><h1 class="dg-banner-title">${esc(doc.title)}</h1>` +
+    `<header class="dg-banner ${counts.attention ? "dg-banner-attn" : "dg-banner-calm"}">` +
+    `<h1 class="dg-banner-title">${esc(doc.title)}</h1>` +
     `<span class="dg-pill">${esc(statusLabel("info", `${counts.items} items`))}</span>` +
     (counts.attention
       ? `<span class="dg-pill">${esc(statusLabel("warn", `${counts.attention} need attention`))}</span>`
@@ -162,11 +228,23 @@ export function renderDashboard(doc, dataByBinding = {}, overlay) {
       ? `<span class="dg-pill">${esc(statusLabel("warn", `${counts.missing} bindings without data`))}</span>`
       : "") +
     counts.statusPills.map(([status, n]) =>
-      `<span class="dg-pill" data-status-pill="${esc(status)}">${esc(statusText(status))} (${n})</span>`).join("") +
+      `<button type="button" class="dg-pill" data-status-pill="${esc(status)}" ` +
+      `data-status-filter="${esc(status)}" aria-pressed="false" ` +
+      `aria-label="filter by ${esc(status.replaceAll("_", " "))}">` +
+      `${esc(statusText(status))} (${n})</button>`).join("") +
+    (shell.search === false ? "" :
+      `<button type="button" class="dg-search-toggle" data-search-toggle ` +
+      `aria-expanded="false" aria-label="search">⌕</button>`) +
     `</header>`;
 
   const search = shell.search === false ? "" :
-    `<input class="dg-search" type="search" data-search-input placeholder="search" aria-label="search dashboard">`;
+    (shell.banner === false
+      ? `<div class="dg-searchrow"><button type="button" class="dg-search-toggle" data-search-toggle ` +
+        `aria-expanded="false" aria-label="search">⌕</button></div>`
+      : "") +
+    `<div class="dg-searchrow" data-search-row hidden>` +
+    `<input class="dg-search" type="search" data-search-input placeholder="search" aria-label="search dashboard">` +
+    `</div>`;
 
   const tabbar = doc.panes.length > 1
     ? `<div class="dg-tabbar" role="tablist" aria-label="dashboard panes">` +
@@ -179,11 +257,14 @@ export function renderDashboard(doc, dataByBinding = {}, overlay) {
 
   const panes = doc.panes.map((pane, i) =>
     `<div class="dg-pane" data-pane="${esc(pane.id)}" role="tabpanel" aria-label="${esc(pane.label)}"${i === 0 ? "" : " hidden"}>` +
-    (pane.units.length
-      ? pane.units.map((unit) => renderUnit(unit, registryMap, dataByBinding)).join("")
-      : `<p class="dg-empty">${esc(statusLabel("reference", "no units yet — add one from the builder"))}</p>`) +
+    renderPaneUnits(pane, registryMap, dataByBinding, definition) +
     `</div>`).join("");
 
-  return `<div class="dg" data-dashboard="${esc(doc.name)}"><style>${CSS}</style>` +
-    `${banner}${search}${tabbar}${panes}</div>`;
+  const scope = `.dg-theme-${definition.name}`;
+  const warningComments = warnings
+    .map((w) => `<!-- theme warning: ${esc(w)} -->`).join("");
+  return `<div class="dg dg-theme-${esc(definition.name)} dg-structure-${esc(definition.structure)}" ` +
+    `data-dashboard="${esc(doc.name)}" data-theme-name="${esc(definition.name)}">` +
+    `<style>${CSS}\n${themeFragmentCss(definition, scope)}</style>` +
+    `${warningComments}${banner}${search}${tabbar}${panes}</div>`;
 }

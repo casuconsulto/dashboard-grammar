@@ -146,7 +146,10 @@ describe("generalized units", () => {
     // axis a breaks at the gap (two single points, no polyline through
     // a fake zero); axis b is absent on day two, so also broken.
     expect(html).not.toContain("<polyline");
-    expect(html).toContain("◆ axis a 5 / 10");   // latest chip, glyph + label + value
+    // latest readout cell: big value over glyph + label + scale
+    expect(html).toContain('<b class="dg-readout-value">5</b>');
+    expect(html).toContain("◆ axis a / 10");
+    expect(html).toContain('data-search="axis a 5 / 10"');
     expect(html).toContain("gaps are unscored, never zero");
     const joined = renderComponent("multi-axis-series", [
       { date: "2027-01-01", values: { a: 5, b: 5 } },

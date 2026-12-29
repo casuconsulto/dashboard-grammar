@@ -340,6 +340,53 @@ change the passcode, then the bridge can be turned off. passkey
 enrollment from the builder binds to the canonical rp. behind
 caddy, forwarded proto/host drive Secure cookies and https og urls.
 
+## visual style: themes (2026-12-29)
+
+style is part of the grammar doc: `shell.theme` is a built-in name
+(`default`, `hub`) or an inline versioned theme definition
+(tokens, tenant-namespaced custom tokens + custom token types,
+typography, component bindings, layout rail/wide units, chrome
+pet/selector). base tokens are defaults, not a cage; unknown
+token/type fails loud unless a declared fallback exists, and
+fallback use always warns. values are validated per type — no
+arbitrary css/js from tenant definitions. export/import carries
+the definition. full contract: `~/workspace/specs/dashboard-grammar.md`
+(visual style section).
+
+hub is a built-in definition instance: hub tokens, gohu, halftone
+ground, 1240 wrap + 270 rail, banner attn/calm with squared
+filter pills + toggle search, streak hero, battery readout cells
++ chart, icon squares, cyan unit titles, counts right. the casu
+catalogue css/boot snippet in `src/theme-catalogue.css` /
+`src/theme-boot.html` are generated verbatim from the pre-grammar
+canonical dashboard (`bun scripts/extract-theme-catalogue.js`);
+the pet (`src/pet.js`) is vendored byte-identical from the themes
+repo and served at `/pet.js`. selector mounts on the authed
+dashboard only; public view has the pet, no selector; login,
+templates, and demo stay default.
+
+builder theme editor: token controls generated from the
+definition (custom tokens included), add/remove custom tokens,
+declare custom token types, typography, component bindings,
+live preview, save/apply, export/import json. wiring api:
+`GET /api/theme`, `PUT /api/theme`, `POST /api/theme/preview`.
+mcp theme tools are specced in the spec and deferred until the
+visual editor is competent; design via export/import meanwhile.
+
+apply prod style to the live oz tenant (provisioning no-ops on an
+existing store): stop the unit first so the running server cannot
+overwrite the store, back the store up, then
+`STORE_PATH=data/store.json bun src/server.js apply-oz-prod-style`,
+start the unit. idempotent; audits `theme.apply_prod_style`.
+style-only rollback: `bun src/server.js set-theme oz default`
+(unit stopped) or set default in the builder editor — content is
+untouched either way.
+
+visual evidence: `audit-visual/before-*.png` (original +
+pre-style grammar), `audit-visual/after-*.png` (hub parity,
+dashboard/builder/theme editor, 1280 + 390, overflow 0).
+regenerate synthetic shots with `bun scripts/audit-visual.js`.
+
 ## rollback (canonical flip)
 
 flip backup: `/etc/caddy/Caddyfile.bak-2026-12-29-0705-pre-grammar-flip`

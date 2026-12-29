@@ -10,7 +10,8 @@
   "summary": "a dashboard is a document: units wired declaratively to data, one renderer, a builder, an api, and an mcp surface onto the same grammar doc. each tenant gets their own instance, login, and split-field encrypted task store the host cannot decrypt.",
   "details": [
     "tenant overlay components are declarative and namespaced, never code and never shadowing a global unit. agents act under task or wiring tokens the tenant grants, scoped, expiring, revocable, and audited.",
-    "canonical oz tenant: unencrypted, public view on, parity sections live through the provider layer (dashboard-feed public/authed, affect authed-only). caddy path-split keeps /api/dashboard/*, /assets/* and exact /view on the existing dashboard api/shell. rollback is a dated Caddyfile restore (README)."
+    "canonical oz tenant: unencrypted, public view on, parity sections live through the provider layer (dashboard-feed public/authed, affect authed-only). caddy path-split keeps /api/dashboard/*, /assets/* and exact /view on the existing dashboard api/shell. rollback is a dated Caddyfile restore (README).",
+    "visual style is part of the grammar doc (shell.theme): built-in default/hub or inline versioned definition with tenant-namespaced custom tokens/types, builder theme editor with live preview, wiring api theme routes; mcp theme tools specced, deferred. oz tenant hub: gohu, halftone, rail, pet + catalogue selector authed, pet-only public."
   ],
   "tags": [
     "dashboard",
@@ -18,7 +19,8 @@
     "mcp",
     "multi-tenant",
     "passkey",
-    "canonical"
+    "canonical",
+    "themes"
   ],
   "link": {
     "label": "open the dashboard",

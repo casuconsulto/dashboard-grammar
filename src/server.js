@@ -59,6 +59,11 @@ import {
 } from "./providers.js";
 import { hydrateOverlay, normalizeOverlay, validateOverlayEntry } from "./overlay.js";
 import {
+  resolveTheme, themePageCss, themeFragmentCss, themeEditorCatalogue,
+  selectorHeadHtml, selectorSheetHtml, selectorScript, petHtml,
+  BUILTIN_THEMES,
+} from "./theme.js";
+import {
   PASSKEY_ALGS,
   PASSKEY_TRANSPORTS,
   b64urlEncode,
@@ -72,6 +77,22 @@ const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const DEFAULT_DOCS_PATH = process.env.SUPPORT_DOCS_PATH ||
   new URL("../../casu/kb/dashboard-grammar-support.md", import.meta.url).pathname;
 const OG_IMAGE_PATH = new URL("../assets/og.png", import.meta.url).pathname;
+// vendored theme assets live under src/ so the deploy sync set
+// carries them: pet.js byte-identical from ozmos343/themes,
+// theme-catalogue.css + theme-boot.html extracted from the original
+// dashboard (scripts/extract-theme-catalogue.js). served on grammar
+// routes because /assets/* belongs to the old stack.
+const PET_JS_PATH = new URL("./pet.js", import.meta.url).pathname;
+const THEME_CATALOGUE_PATH = new URL("./theme-catalogue.css", import.meta.url).pathname;
+const THEME_BOOT_PATH = new URL("./theme-boot.html", import.meta.url).pathname;
+let themeBootCache = null;
+function themeBootHtml() {
+  if (themeBootCache === null) {
+    try { themeBootCache = readFileSync(THEME_BOOT_PATH, "utf8"); }
+    catch { themeBootCache = ""; }
+  }
+  return themeBootCache;
+}
 
 const BUILTIN_DOCS = `# dashboard grammar support (built-in minimal)
 
@@ -756,6 +777,48 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
     },
   });
 
+
+  // theme ops (rest only in this slice; mcp theme tools are specced
+  // and deferred until the visual editor is competent — agents use
+  // export/import + this wiring api meanwhile).
+  function themePayload(actor) {
+    const doc = ensureDoc(actor);
+    const { definition, warnings, builtin } = resolveTheme(doc.shell?.theme);
+    return {
+      theme: doc.shell?.theme ?? "default",
+      definition, warnings, builtin,
+      username: actor.instance.username,
+      catalogue: themeEditorCatalogue(),
+      builtins: BUILTIN_THEMES,
+    };
+  }
+  function setTheme(actor, input) {
+    const raw = input?.theme ?? input?.definition ?? input?.name;
+    if (raw === undefined) throw new Error("theme (built-in name or definition object) is required");
+    const { definition, warnings, builtin } = resolveTheme(raw);
+    const doc = structuredClone(ensureDoc(actor));
+    // built-ins store as the name; custom definitions store
+    // normalized, so export/import carries exactly what renders.
+    doc.shell = { ...(doc.shell || {}), theme: builtin || definition };
+    setDoc(actor, doc, "theme.set");
+    record(actor, "theme.set.detail", {
+      name: definition.name, structure: definition.structure, builtin,
+    });
+    return { ...themePayload(actor), warnings };
+  }
+  function previewTheme(input) {
+    const raw = input?.theme ?? input?.definition ?? input?.name;
+    if (raw === undefined) throw new Error("theme (built-in name or definition object) is required");
+    const { definition, warnings, builtin } = resolveTheme(raw);
+    // preview shows the definition's own token values even when the
+    // catalogue selector would override them on the dashboard.
+    const forCss = structuredClone(definition);
+    forCss.chrome = { ...(forCss.chrome || {}), selector: false };
+    const css = themeFragmentCss(forCss, "#theme-preview .dg") + "\n" +
+      themePageCss(forCss, `body.theme-${definition.structure}`);
+    return { definition, warnings, builtin, css };
+  }
+
   function diagnostics(actor) {
     const instance = actor.instance;
     const byStatus = {};
@@ -777,6 +840,12 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
         health: p.instance.health, cacheWatermark: p.instance.cacheWatermark,
       })),
       authBridgeEnabled: Boolean(instance.authBridge?.enabled),
+      theme: (() => {
+        try {
+          const { definition, builtin } = resolveTheme(instance.grammarDoc?.shell?.theme);
+          return { name: definition.name, structure: definition.structure, builtin };
+        } catch { return { name: null, structure: null, builtin: null }; }
+      })(),
       auditCount: instance.audit.length,
       grammarCorePresent: core.present,
       actor: actorName(actor),
@@ -1065,7 +1134,7 @@ document.getElementById("passkey").addEventListener("click", async () => {
         .filter((r) => r.taskId);
       if (items.length) {
         dispatch = `<section id="dispatch"><h2>dispatch</h2>` + items.map((r) => `
-<div class="card">
+<div class="card dispatch-card">
 <strong>${escapeHtml(r.title)}</strong>
 <span class="chip">▸ ${escapeHtml(r.group || "")}</span>
 ${r.dispatch_state ? `<span class="chip">■ dispatch: ${escapeHtml(r.dispatch_state)}</span>` : ""}
@@ -1081,92 +1150,688 @@ ${r.request ? `<div class="muted">${escapeHtml(r.request)}</div>` : ""}
     return words + rendered + dispatch;
   }
 
+
+  // ----- theme page chrome -----
+  // visual style is grammar (shell.theme); the host page stamps the
+  // structure class on <body>, emits page css, and — hub chrome
+  // only — the topbar/intro/pet/selector the original dashboard
+  // carries. selector mounts on the authed dashboard only; public
+  // view gets the pet and no selector; login stays default.
+
+  function themeOf(instance) {
+    return resolveTheme(instance?.grammarDoc?.shell?.theme);
+  }
+
+  function themeHeadHtml(definition, { selector = false } = {}) {
+    if (definition.structure !== "hub" && !selector) return "";
+    const parts = [];
+    if (selector) parts.push(themeBootHtml());
+    parts.push(`<link rel="stylesheet" href="/theme-catalogue.css">`);
+    if (selector) {
+      parts.push(`<link rel="stylesheet" href="https://themes.casuconsulto.click/selector.css">`);
+      parts.push(`<script src="https://themes.casuconsulto.click/selector.js" defer></script>`);
+    }
+    return parts.join("\n");
+  }
+
+  function bodyAttrs(definition) {
+    return `class="theme-${escapeHtml(definition.structure)}" data-dg-theme="${escapeHtml(definition.name)}"`;
+  }
+
+  function pageStyleHtml(definition) {
+    return `<style>${css}\n${themePageCss(definition, `body.theme-${definition.structure}`)}</style>`;
+  }
+
+  const ICON_REFRESH = `<svg class="ic sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.3-5.6M20 3v4h-4"/></svg>`;
+  const ICON_THEME = `<svg class="ic sm" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17M3.5 12h17M6 6c2 2 4 3 6 3s4-1 6-3M6 18c2-2 4-3 6-3s4 1 6 3"/></svg>`;
+  const ICON_CUSTOMIZE = `<svg class="ic sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/></svg>`;
+  const ICON_CLOCK = `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>`;
+
+  function hubTopbarHtml({ authed = false, builder = false, publicView = false, username = "" } = {}) {
+    const parts = [`<a class="btn" href="${builder ? "/builder" : authed ? "/" : ""}" aria-label="refresh">${ICON_REFRESH}refresh</a>`];
+    if (authed && !builder)
+      parts.push(`<button class="btn" id="themeBtn" type="button">${ICON_THEME}theme</button>`);
+    if (builder)
+      parts.push(`<a class="btn" href="#theme-editor">${ICON_THEME}theme</a>`);
+    if (authed && !builder)
+      parts.push(`<a class="btn" href="/builder">${ICON_CUSTOMIZE}customize</a>`);
+    if (builder)
+      parts.push(`<a class="btn" href="/">${ICON_CUSTOMIZE}dashboard</a>`);
+    if (authed && publicView && username)
+      parts.push(`<a class="btn" href="/view/${escapeHtml(username)}">◎ public view</a>`);
+    if (authed)
+      parts.push(`<form method="post" action="/logout" style="display:contents"><button class="btn" type="submit">log out</button></form>`);
+    return `<div class="topbar">${parts.join("")}</div>`;
+  }
+
+  function hubIntroHtml(instance, definition, { pet = false, title = null } = {}) {
+    const tz = definition.chrome?.timezone || "UTC";
+    const now = new Date();
+    const dateText = new Intl.DateTimeFormat("en-US", {
+      weekday: "long", month: "long", day: "numeric", year: "numeric", timeZone: tz,
+    }).format(now).toLowerCase();
+    const timeText = new Intl.DateTimeFormat("en-US", {
+      hour: "2-digit", minute: "2-digit", hour12: false, timeZoneName: "short", timeZone: tz,
+    }).format(now).toLowerCase();
+    const heading = title || instance.grammarDoc?.title || "dashboard";
+    return `<header class="intro"><div class="intro-copy">` +
+      `<p class="eyebrow">${escapeHtml(dateText)}</p>` +
+      `<h1>${escapeHtml(heading)}</h1>` +
+      (definition.chrome?.subtitle
+        ? `<p class="sub">${escapeHtml(definition.chrome.subtitle)}</p>` : "") +
+      `<div class="updated">${ICON_CLOCK}<span>rendered ${escapeHtml(dateText)}, ${escapeHtml(timeText)}</span></div>` +
+      `</div>${pet && definition.chrome?.pet ? petHtml() : ""}</header>`;
+  }
+
+  // shared dashboard client behaviour: search toggle + filter,
+  // status filter pills, pane tabs, catalog open/back, dispatch
+  // forms. one script for dashboard, builder preview, public view.
+  function dashboardClientScript({ dispatch = true } = {}) {
+    return `
+(function(){
+  var searchInput=document.querySelector("[data-search-input]");
+  var searchRow=document.querySelector("[data-search-row]");
+  var activeStatus="";
+  function applyFilter(){
+    var q=searchInput?searchInput.value.trim().toLowerCase():"";
+    for(var unit of document.querySelectorAll(".dg-unit")){
+      var visible=0;
+      for(var row of unit.querySelectorAll("[data-search-item]")){
+        var text=row.getAttribute("data-search")||"";
+        var hit=(!q||text.includes(q))&&(!activeStatus||text.includes(activeStatus));
+        row.style.display=hit?"":"none";
+        if(hit)visible++;
+      }
+      var noResults=unit.querySelector("[data-no-results]");
+      if(noResults)noResults.hidden=!((q||activeStatus)&&visible===0);
+    }
+  }
+  for(var toggle of document.querySelectorAll("[data-search-toggle]")){
+    toggle.addEventListener("click",function(){
+      if(!searchRow)return;
+      var open=searchRow.hidden;
+      searchRow.hidden=!open;
+      toggle.setAttribute("aria-expanded",String(open));
+      if(open&&searchInput)searchInput.focus();
+      if(!open&&searchInput){searchInput.value="";applyFilter();}
+    });
+  }
+  if(searchInput)searchInput.addEventListener("input",applyFilter);
+  for(var pill of document.querySelectorAll("[data-status-filter]")){
+    pill.addEventListener("click",function(){
+      var status=pill.getAttribute("data-status-filter");
+      activeStatus=activeStatus===status?"":status;
+      for(var other of document.querySelectorAll("[data-status-filter]"))
+        other.setAttribute("aria-pressed",String(other.getAttribute("data-status-filter")===activeStatus));
+      applyFilter();
+    });
+  }
+  for(var tab of document.querySelectorAll("[data-pane-tab]")){
+    tab.addEventListener("click",function(){
+      var paneId=tab.getAttribute("data-pane-tab");
+      for(var other of document.querySelectorAll("[data-pane-tab]"))
+        other.setAttribute("aria-selected",String(other===tab));
+      for(var pane of document.querySelectorAll("[data-pane]"))
+        pane.hidden=pane.getAttribute("data-pane")!==paneId;
+    });
+  }
+  for(var opener of document.querySelectorAll("[data-catalog-open]")){
+    opener.addEventListener("click",function(){
+      var key=opener.getAttribute("data-catalog-open");
+      var wrap=opener.closest("[data-catalog]");
+      if(!wrap)return;
+      for(var reader of wrap.querySelectorAll("[data-reader]"))
+        reader.hidden=reader.getAttribute("data-reader")!==key;
+      var list=wrap.querySelector("[data-catalog-list]");
+      if(list)list.hidden=true;
+    });
+  }
+  for(var back of document.querySelectorAll("[data-catalog-back]")){
+    back.addEventListener("click",function(){
+      var wrap=back.closest("[data-catalog]");
+      if(!wrap)return;
+      for(var reader of wrap.querySelectorAll("[data-reader]"))reader.hidden=true;
+      var list=wrap.querySelector("[data-catalog-list]");
+      if(list)list.hidden=false;
+    });
+  }
+  ${dispatch ? `
+  for(var form of document.querySelectorAll(".dispatch-form")){
+    (function(form){
+      var msg=form.querySelector(".dispatch-msg");
+      form.addEventListener("submit",async function(event){
+        event.preventDefault();
+        var instruction=form.querySelector("[name=instruction]").value.trim();
+        if(!instruction)return;
+        msg.textContent="dispatching…";
+        try{
+          var res=await fetch("/api/dispatch",{method:"POST",
+            headers:{"content-type":"application/json"},
+            body:JSON.stringify({task_id:form.dataset.taskId,instruction})});
+          var data=await res.json().catch(function(){return{};});
+          msg.textContent=res.ok?"dispatched — status button polls the result"
+            :"dispatch failed: "+(data.error||res.status);
+        }catch{msg.textContent="dispatch failed: network";}
+      });
+      form.querySelector(".dispatch-status").addEventListener("click",async function(){
+        try{
+          var res=await fetch("/api/dispatch-status?task_id="+encodeURIComponent(form.dataset.taskId));
+          var data=await res.json().catch(function(){return{};});
+          var d=data.dispatch||{};
+          msg.textContent=res.ok
+            ?"dispatch state: "+(d.state||"none")+(d.report?" — "+d.report:"")
+            :"status failed: "+(data.error||res.status);
+        }catch{msg.textContent="status failed: network";}
+      });
+    })(form);
+  }
+  ` : ""}
+})();
+`.trim();
+  }
+
   // clean dashboard page: units + dispatch only. builder lives at
   // /builder (session-gated) so the dashboard surface stays a dashboard.
   async function dashboardPage(actor, origin = "") {
     const instance = actor.instance;
     const tasks = await listTasks(actor);
     const rendered = await renderSection(instance, tasks, "authed");
-    return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${escapeHtml(instance.username)} dashboard</title>
-${ogHead(origin, "dashboard grammar", "a dashboard is a document: units, builder, templates, mcp, split-field encryption.")}
-<style>${css}</style></head>
-<body><main>
-<h1>${escapeHtml(instance.username)} dashboard</h1>
+    const { definition } = themeOf(instance);
+    const hub = definition.structure === "hub";
+    const selector = hub && definition.chrome?.selector;
+    const header = hub
+      ? hubTopbarHtml({ authed: true, publicView: instance.publicView, username: instance.username }) +
+        hubIntroHtml(instance, definition, { pet: true })
+      : `<h1>${escapeHtml(instance.username)} dashboard</h1>
 <p>
 <span class="chip">${instance.encrypted ? "▣ encrypted" : "□ unencrypted"}</span>
 <span class="chip">${instance.publicView ? "◎ public view on" : "◉ public view off"}</span>
 <a class="chip" href="/builder">▦ builder</a>
 ${instance.publicView ? `<a class="chip" href="/view/${escapeHtml(instance.username)}">◎ public view</a>` : ""}
-</p>
+</p>`;
+    const footer = hub
+      ? `<footer><span class="chip">${instance.encrypted ? "▣ encrypted" : "□ unencrypted"}</span>` +
+        `<span class="chip">${instance.publicView ? "◎ public view on" : "◉ public view off"}</span>` +
+        `<span>a snapshot of your day · rendered from the grammar doc</span></footer>`
+      : `<form method="post" action="/logout"><p><button type="submit">log out</button></p></form>`;
+    return `<!doctype html>
+<html lang="en"${hub ? ' data-theme="hub" data-palette="" data-font="gohu"' : ""}><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtml(instance.grammarDoc?.title || instance.username + " dashboard")}</title>
+${ogHead(origin, "dashboard grammar", "a dashboard is a document: units, builder, templates, mcp, split-field encryption.")}
+${themeHeadHtml(definition, { selector })}
+${pageStyleHtml(definition)}</head>
+<body ${bodyAttrs(definition)}><main>
+${header}
 <section id="dashboard">${rendered}</section>
-<form method="post" action="/logout"><p><button type="submit">log out</button></p></form>
+${footer}
+${selector ? selectorSheetHtml() : ""}
 <script>
-const searchInput = document.querySelector("[data-search-input]");
-if (searchInput) searchInput.addEventListener("input", () => {
-  const q = searchInput.value.trim().toLowerCase();
-  for (const unit of document.querySelectorAll(".dg-unit")) {
-    let visible = 0;
-    for (const row of unit.querySelectorAll("[data-search-item]")) {
-      const hit = !q || (row.getAttribute("data-search") || "").includes(q);
-      row.style.display = hit ? "" : "none";
-      if (hit) visible++;
-    }
-    const noResults = unit.querySelector("[data-no-results]");
-    if (noResults) noResults.hidden = !(q && visible === 0);
-  }
-});
-for (const form of document.querySelectorAll(".dispatch-form")) {
-  const msg = form.querySelector(".dispatch-msg");
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    const instruction = form.querySelector("[name=instruction]").value.trim();
-    if (!instruction) return;
-    msg.textContent = "dispatching…";
-    try {
-      const res = await fetch("/api/dispatch", {method: "POST",
-        headers: {"content-type": "application/json"},
-        body: JSON.stringify({task_id: form.dataset.taskId, instruction})});
-      const data = await res.json().catch(() => ({}));
-      msg.textContent = res.ok ? "dispatched — status button polls the result"
-        : "dispatch failed: " + (data.error || res.status);
-    } catch { msg.textContent = "dispatch failed: network"; }
-  });
-  form.querySelector(".dispatch-status").addEventListener("click", async () => {
-    try {
-      const res = await fetch("/api/dispatch-status?task_id=" + encodeURIComponent(form.dataset.taskId));
-      const data = await res.json().catch(() => ({}));
-      const d = data.dispatch || {};
-      msg.textContent = res.ok
-        ? "dispatch state: " + (d.state || "none") + (d.report ? " — " + d.report : "")
-        : "status failed: " + (data.error || res.status);
-    } catch { msg.textContent = "status failed: network"; }
-  });
-}
+${dashboardClientScript()}
+${selector ? selectorScript() : ""}
 </script>
 </main></body></html>`;
   }
+
+  // ----- visual theme editor -----
+  // basic but competent: token controls generated from the theme
+  // definition (base + custom tokens, custom token types),
+  // typography, component bindings, layout/chrome, live preview
+  // through POST /api/theme/preview (server compiles the css, one
+  // compiler), save/apply through PUT /api/theme, export/import of
+  // the definition json. mcp theme tools are specced and deferred
+  // until this editor is competent; agents use export/import + the
+  // wiring api meanwhile.
+
+  function themeEditorHtml(instance) {
+    return `
+<h2 id="theme-editor">theme</h2>
+<p class="muted">visual style is part of your dashboard document. edit tokens,
+typography, and component bindings; preview is live on the dashboard above.
+your own tokens and token types live in your namespace
+(<strong>${escapeHtml(instance.username)}:…</strong>) — you are not locked into
+the base token names. values are validated per type; arbitrary css is refused.</p>
+<p id="theme-current" class="muted" role="status"></p>
+<div class="row">
+<div><label for="theme-start">start from</label>
+<select id="theme-start"><option value="">current saved theme</option>
+<option value="default">default (built-in)</option>
+<option value="hub">hub (built-in)</option></select></div>
+<button id="theme-load-start" type="button">load as draft</button>
+<button id="theme-apply-builtin" type="button">apply built-in directly</button>
+</div>
+<div class="row">
+<div><label for="theme-name">theme name (slug)</label><input id="theme-name"></div>
+<div><label for="theme-title">title</label><input id="theme-title"></div>
+<div><label for="theme-structure">structure</label>
+<select id="theme-structure"><option value="default">default</option><option value="hub">hub</option></select></div>
+</div>
+<label><input id="theme-chrome-pet" type="checkbox" style="width:auto;min-height:auto"> pet in the header</label>
+<label><input id="theme-chrome-selector" type="checkbox" style="width:auto;min-height:auto">
+casu catalogue selector on the dashboard (catalogue picks override token colours while this is on; turn it off to make token edits govern)</label>
+<div class="row">
+<div><label for="theme-subtitle">subtitle</label><input id="theme-subtitle"></div>
+<div><label for="theme-rail">rail units (comma-separated unit ids)</label><input id="theme-rail"></div>
+<div><label for="theme-wide">wide units (comma-separated unit ids)</label><input id="theme-wide"></div>
+</div>
+
+<h3>tokens</h3>
+<div id="theme-tokens"></div>
+<h4>add your own token</h4>
+<div class="row">
+<div><label for="theme-new-token-name">name (${escapeHtml(instance.username)}:…)</label>
+<input id="theme-new-token-name" placeholder="accent-glow"></div>
+<div><label for="theme-new-token-type">type</label><select id="theme-new-token-type"></select></div>
+<div><label for="theme-new-token-value">value</label><input id="theme-new-token-value"></div>
+<button id="theme-add-token" type="button">add token</button>
+</div>
+
+<h3>your token types</h3>
+<div id="theme-token-types"></div>
+<h4>add a token type</h4>
+<div class="row">
+<div><label for="theme-new-type-name">name (${escapeHtml(instance.username)}:…)</label>
+<input id="theme-new-type-name" placeholder="soft-shadow"></div>
+<div><label for="theme-new-type-value">value type</label><select id="theme-new-type-value"></select></div>
+<div><label for="theme-new-type-values">enum values (comma-separated, enum only)</label>
+<input id="theme-new-type-values"></div>
+<div><label for="theme-new-type-default">default</label><input id="theme-new-type-default"></div>
+<div><label for="theme-new-type-fallback">fallback</label><input id="theme-new-type-fallback"></div>
+<button id="theme-add-type" type="button">add token type</button>
+</div>
+
+<h3>typography</h3>
+<div class="row">
+<div><label for="theme-typo-font">font (token name or stack)</label><input id="theme-typo-font"></div>
+<div><label for="theme-typo-heading-font">heading font</label><input id="theme-typo-heading-font"></div>
+<div><label for="theme-typo-size">base size</label><input id="theme-typo-size"></div>
+<div><label for="theme-typo-line">line height</label><input id="theme-typo-line" type="number" step="0.05" min="0.8" max="3"></div>
+<div><label for="theme-typo-button-case">button case</label>
+<select id="theme-typo-button-case"><option>none</option><option>uppercase</option><option>lowercase</option><option>capitalize</option></select></div>
+<div><label for="theme-typo-heading-case">heading case</label>
+<select id="theme-typo-heading-case"><option>none</option><option>uppercase</option><option>lowercase</option><option>capitalize</option></select></div>
+</div>
+
+<h3>component bindings</h3>
+<div id="theme-bindings"></div>
+<div class="row">
+<div><label for="theme-new-binding-slot">component</label><select id="theme-new-binding-slot"></select></div>
+<div><label for="theme-new-binding-property">property</label><select id="theme-new-binding-property"></select></div>
+<div><label for="theme-new-binding-token">token</label><select id="theme-new-binding-token"></select></div>
+<button id="theme-add-binding" type="button">add binding</button>
+</div>
+
+<h3>save / export / import</h3>
+<p id="theme-msg" role="status" class="muted"></p>
+<div class="row">
+<button id="theme-save" type="button" class="primary">save + apply theme</button>
+<button id="theme-export" type="button">export definition</button>
+<button id="theme-import" type="button">import definition as draft</button>
+</div>
+<label for="theme-json">theme definition json (export / import)</label>
+<textarea id="theme-json" rows="10"></textarea>
+`;
+  }
+
+  function themeEditorScript() {
+    return `
+(function(){
+  var state=null, catalogue=null, username="", savedTheme=null, previewTimer=null;
+  var $=function(id){return document.getElementById(id);};
+  var msg=function(t){$("theme-msg").textContent=t;};
+  var clone=function(v){return JSON.parse(JSON.stringify(v));};
+  function el(tag,text,className){
+    var node=document.createElement(tag);
+    if(text!=null)node.textContent=text;
+    if(className)node.className=className;
+    return node;
+  }
+  function tokenTypeOf(name){
+    var entry=state.tokens[name];
+    if(entry&&entry.type)return entry.type;
+    return catalogue.baseTokens[name]?catalogue.baseTokens[name].type:"string";
+  }
+  function resolvedTokens(){
+    var out={};
+    for(var name in catalogue.baseTokens)
+      out[name]={type:catalogue.baseTokens[name].type,value:catalogue.baseTokens[name].default,
+        description:catalogue.baseTokens[name].description,base:true};
+    for(var custom in state.tokens){
+      var entry=state.tokens[custom];
+      if(typeof entry==="string"||typeof entry==="number")entry={type:tokenTypeOf(custom),value:entry};
+      out[custom]={type:entry.type,value:entry.ref?("(ref: "+entry.ref+")"):entry.value,
+        description:entry.description||"",base:!!catalogue.baseTokens[custom]};
+    }
+    return out;
+  }
+  function collectMeta(){
+    state.name=$("theme-name").value.trim()||state.name;
+    var title=$("theme-title").value.trim();
+    if(title)state.title=title;else delete state.title;
+    state.structure=$("theme-structure").value;
+    state.chrome=state.chrome||{};
+    state.chrome.pet=$("theme-chrome-pet").checked;
+    state.chrome.selector=$("theme-chrome-selector").checked;
+    var subtitle=$("theme-subtitle").value.trim();
+    if(subtitle)state.chrome.subtitle=subtitle;else delete state.chrome.subtitle;
+    var split=function(id){return $(id).value.split(",").map(function(x){return x.trim();}).filter(Boolean);};
+    state.layout={railUnits:split("theme-rail"),wideUnits:split("theme-wide")};
+    state.typography=state.typography||{};
+    var typo={fontFamily:"theme-typo-font",headingFontFamily:"theme-typo-heading-font",
+      baseSize:"theme-typo-size"};
+    for(var field in typo){
+      var v=$(typo[field]).value.trim();
+      if(v)state.typography[field]=v;else delete state.typography[field];
+    }
+    var line=Number($("theme-typo-line").value);
+    if(Number.isFinite(line)&&line>0)state.typography.lineHeight=line;
+    state.typography.buttonCase=$("theme-typo-button-case").value;
+    state.typography.headingCase=$("theme-typo-heading-case").value;
+    return state;
+  }
+  function schedulePreview(){
+    collectMeta();
+    clearTimeout(previewTimer);
+    previewTimer=setTimeout(preview,300);
+  }
+  async function preview(){
+    try{
+      var data=await api("/api/theme/preview",{method:"POST",
+        body:JSON.stringify({definition:collectMeta()})});
+      $("theme-preview-style").textContent=data.css;
+      var root=document.querySelector("#theme-preview .dg");
+      if(root)root.className="dg dg-theme-"+data.definition.name+" dg-structure-"+data.definition.structure;
+      document.body.className="theme-"+data.definition.structure;
+      msg(data.warnings&&data.warnings.length
+        ?"preview: "+data.warnings.join("; ")
+        :"preview live — save to apply for real");
+    }catch(err){
+      msg("preview refused: "+String(err.message||err)+" (last good preview stays)");
+    }
+  }
+  function renderTokens(){
+    var tokens=resolvedTokens();
+    var list=$("theme-tokens");
+    list.replaceChildren(...Object.keys(tokens).sort().map(function(name){
+      var spec=tokens[name];
+      var card=el("div",null,"card");
+      card.append(el("strong",name),el("span"," "+spec.type,"chip"),
+        el("span",spec.base?" base":" yours","chip"));
+      if(spec.description)card.append(el("div",spec.description,"muted"));
+      var row=el("div",null,"row token-row");
+      var input=el("input");input.value=spec.value==null?"":String(spec.value);
+      input.setAttribute("aria-label","value for token "+name);
+      input.addEventListener("input",function(){
+        state.tokens[name]={type:spec.type,value:input.value,
+          description:spec.description||undefined};
+        if(color&&/^#[0-9a-f]{6}$/i.test(input.value))color.value=input.value;
+        schedulePreview();
+      });
+      var color=null;
+      if(spec.type==="color"&&/^#[0-9a-f]{6}$/i.test(String(spec.value))){
+        color=el("input");color.type="color";color.value=spec.value;
+        color.style.width="64px";color.style.flex="0 0 64px";
+        color.setAttribute("aria-label","colour picker for "+name);
+        color.addEventListener("input",function(){
+          input.value=color.value;
+          input.dispatchEvent(new Event("input"));
+        });
+        row.append(color);
+      }
+      row.append(input);
+      if(!spec.base){
+        var remove=el("button","remove token");
+        remove.addEventListener("click",function(){
+          delete state.tokens[name];renderAll();schedulePreview();
+        });
+        row.append(remove);
+      }
+      card.append(row);
+      return card;
+    }));
+    var typeSelect=$("theme-new-token-type");
+    var types=catalogue.primitiveTypes.concat(Object.keys(state.tokenTypes||{}));
+    typeSelect.replaceChildren(...types.map(function(t){
+      var o=el("option",t);o.value=t;return o;
+    }));
+    var tokenSelect=$("theme-new-binding-token");
+    tokenSelect.replaceChildren(...Object.keys(tokens).sort().map(function(name){
+      var o=el("option",name);o.value=name;return o;
+    }));
+  }
+  function renderTokenTypes(){
+    var list=$("theme-token-types");
+    var names=Object.keys(state.tokenTypes||{});
+    if(!names.length){
+      list.replaceChildren(el("p","no custom token types yet — add one below and tokens can use it.","muted"));
+    }else{
+      list.replaceChildren(...names.sort().map(function(name){
+        var def=state.tokenTypes[name];
+        var card=el("div",null,"card");
+        card.append(el("strong",name),el("span"," "+def.valueType,"chip"));
+        if(def.description)card.append(el("div",def.description,"muted"));
+        var row=el("div",null,"row");
+        var fields=[["values","enum values (comma-separated)",
+            Array.isArray(def.values)?def.values.join(", "):""],
+          ["min","min",def.min==null?"":def.min],["max","max",def.max==null?"":def.max],
+          ["default","default",def.default==null?"":def.default],
+          ["fallback","fallback",def.fallback==null?"":def.fallback],
+          ["description","description",def.description||""]];
+        for(var pair of fields){
+          (function(field,label,value){
+            var wrap=el("div");
+            wrap.append(el("label",label));
+            var input=el("input");input.value=value;
+            input.addEventListener("input",function(){
+              var v=input.value.trim();
+              if(field==="values"){
+                if(v)def.values=v.split(",").map(function(x){return x.trim();}).filter(Boolean);
+                else delete def.values;
+              }else if(field==="min"||field==="max"){
+                if(v)def[field]=Number(v);else delete def[field];
+              }else{
+                if(v)def[field]=v;else delete def[field];
+              }
+              schedulePreview();
+            });
+            wrap.append(input);row.append(wrap);
+          })(pair[0],pair[1],pair[2]);
+        }
+        var remove=el("button","remove type");
+        remove.addEventListener("click",function(){
+          delete state.tokenTypes[name];renderAll();schedulePreview();
+        });
+        row.append(remove);
+        card.append(row);
+        return card;
+      }));
+    }
+    var valueSelect=$("theme-new-type-value");
+    valueSelect.replaceChildren(...catalogue.primitiveTypes.map(function(t){
+      var o=el("option",t);o.value=t;return o;
+    }));
+  }
+  function renderBindings(){
+    var list=$("theme-bindings");
+    var rows=[];
+    for(var slot in state.components||{}){
+      for(var property in state.components[slot]){
+        (function(slot,property){
+          var binding=state.components[slot][property];
+          var shown=typeof binding==="string"?binding
+            :binding.token?binding.token:("value: "+binding.value);
+          var card=el("div",null,"card");
+          card.append(el("strong",slot+"."+property),
+            el("span"," → "+shown,"chip"));
+          var remove=el("button","remove binding");
+          remove.addEventListener("click",function(){
+            delete state.components[slot][property];
+            renderBindings();schedulePreview();
+          });
+          card.append(remove);
+          rows.push(card);
+        })(slot,property);
+      }
+    }
+    list.replaceChildren(...(rows.length?rows:
+      [el("p","no component bindings — tokens still drive the base surfaces.","muted")]));
+    var slotSelect=$("theme-new-binding-slot");
+    slotSelect.replaceChildren(...Object.keys(catalogue.componentSlots).map(function(slot){
+      var o=el("option",slot+" — "+catalogue.componentSlots[slot].label);
+      o.value=slot;return o;
+    }));
+    renderBindingProperties();
+  }
+  function renderBindingProperties(){
+    var slot=$("theme-new-binding-slot").value;
+    var props=slot&&catalogue.componentSlots[slot]
+      ?Object.keys(catalogue.componentSlots[slot].properties):[];
+    $("theme-new-binding-property").replaceChildren(...props.map(function(p){
+      var o=el("option",p);o.value=p;return o;
+    }));
+  }
+  function renderMeta(){
+    $("theme-name").value=state.name||"";
+    $("theme-title").value=state.title||"";
+    $("theme-structure").value=state.structure||"default";
+    $("theme-chrome-pet").checked=!!(state.chrome&&state.chrome.pet);
+    $("theme-chrome-selector").checked=!!(state.chrome&&state.chrome.selector);
+    $("theme-subtitle").value=(state.chrome&&state.chrome.subtitle)||"";
+    $("theme-rail").value=((state.layout&&state.layout.railUnits)||[]).join(", ");
+    $("theme-wide").value=((state.layout&&state.layout.wideUnits)||[]).join(", ");
+    var typo=state.typography||{};
+    var refText=function(ref){return !ref?"":typeof ref==="string"?ref:ref.token||ref.value||"";};
+    $("theme-typo-font").value=refText(typo.fontFamily);
+    $("theme-typo-heading-font").value=refText(typo.headingFontFamily);
+    $("theme-typo-size").value=refText(typo.baseSize);
+    $("theme-typo-line").value=typo.lineHeight||"";
+    $("theme-typo-button-case").value=typo.buttonCase||"none";
+    $("theme-typo-heading-case").value=typo.headingCase||"none";
+  }
+  function renderAll(){renderMeta();renderTokens();renderTokenTypes();renderBindings();}
+  async function refreshTheme(){
+    var data=await api("/api/theme");
+    catalogue=data.catalogue;username=data.username;
+    savedTheme=data.theme;
+    state=clone(data.definition);
+    $("theme-current").textContent="saved theme: "+data.definition.name+
+      " ("+data.definition.structure+" structure"+
+      (data.builtin?", built-in "+data.builtin:"")+")";
+    renderAll();
+  }
+  for(var id of ["theme-name","theme-title","theme-structure","theme-chrome-pet",
+      "theme-chrome-selector","theme-subtitle","theme-rail","theme-wide",
+      "theme-typo-font","theme-typo-heading-font","theme-typo-size",
+      "theme-typo-line","theme-typo-button-case","theme-typo-heading-case"]){
+    $(id).addEventListener("input",schedulePreview);
+    $(id).addEventListener("change",schedulePreview);
+  }
+  $("theme-new-binding-slot").addEventListener("change",renderBindingProperties);
+  $("theme-load-start").addEventListener("click",async function(){
+    var start=$("theme-start").value;
+    if(!start){await refreshTheme();msg("draft reset to the saved theme");return;}
+    var data=await api("/api/theme");
+    catalogue=data.catalogue;
+    state=clone(data.builtins[start]);
+    if(start==="hub"||start==="default")state.name=start+"-custom";
+    renderAll();schedulePreview();
+    msg("draft loaded from built-in "+start+" — save to apply it as your theme");
+  });
+  $("theme-apply-builtin").addEventListener("click",async function(){
+    var start=$("theme-start").value;
+    if(!start){msg("pick a built-in first");return;}
+    try{
+      await api("/api/theme",{method:"PUT",body:JSON.stringify({theme:start})});
+      msg("built-in "+start+" applied — reloading");
+      location.reload();
+    }catch(err){msg(String(err.message||err));}
+  });
+  $("theme-add-token").addEventListener("click",function(){
+    var suffix=$("theme-new-token-name").value.trim();
+    if(!suffix){msg("name the token first");return;}
+    var name=suffix.includes(":")?suffix:username+":"+suffix;
+    state.tokens[name]={type:$("theme-new-token-type").value,
+      value:$("theme-new-token-value").value};
+    renderAll();schedulePreview();
+  });
+  $("theme-add-type").addEventListener("click",function(){
+    var suffix=$("theme-new-type-name").value.trim();
+    if(!suffix){msg("name the token type first");return;}
+    var name=suffix.includes(":")?suffix:username+":"+suffix;
+    var def={valueType:$("theme-new-type-value").value};
+    var values=$("theme-new-type-values").value.trim();
+    if(values)def.values=values.split(",").map(function(x){return x.trim();}).filter(Boolean);
+    var dflt=$("theme-new-type-default").value.trim();
+    if(dflt)def.default=dflt;
+    var fb=$("theme-new-type-fallback").value.trim();
+    if(fb)def.fallback=fb;
+    state.tokenTypes=state.tokenTypes||{};
+    state.tokenTypes[name]=def;
+    renderAll();schedulePreview();
+  });
+  $("theme-add-binding").addEventListener("click",function(){
+    var slot=$("theme-new-binding-slot").value;
+    var property=$("theme-new-binding-property").value;
+    var token=$("theme-new-binding-token").value;
+    if(!slot||!property||!token){msg("pick component, property, and token");return;}
+    state.components=state.components||{};
+    state.components[slot]=state.components[slot]||{};
+    state.components[slot][property]=token;
+    renderBindings();schedulePreview();
+  });
+  $("theme-save").addEventListener("click",async function(){
+    try{
+      var data=await api("/api/theme",{method:"PUT",
+        body:JSON.stringify({definition:collectMeta()})});
+      msg("theme saved: "+data.definition.name+" — reloading");
+      location.reload();
+    }catch(err){msg("save refused: "+String(err.message||err));}
+  });
+  $("theme-export").addEventListener("click",function(){
+    $("theme-json").value=JSON.stringify(collectMeta(),null,2);
+    msg("definition exported above — it also travels inside the dashboard doc export");
+  });
+  $("theme-import").addEventListener("click",function(){
+    try{
+      state=JSON.parse($("theme-json").value);
+      renderAll();schedulePreview();
+      msg("imported as draft — preview above, save to apply");
+    }catch(err){msg("import refused: "+String(err.message||err));}
+  });
+  refreshTheme().catch(function(err){msg(String(err.message||err));});
+})();
+`.trim();
+  }
+
 
   async function builderPage(actor, origin = "") {
     const instance = actor.instance;
     const tasks = await listTasks(actor);
     const rendered = await renderSection(instance, tasks, "authed");
-    return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${escapeHtml(instance.username)} builder</title>
-${ogHead(origin, "dashboard grammar", "a dashboard is a document: units, builder, templates, mcp, split-field encryption.")}
-<style>${css}</style></head>
-<body><main>
-<h1>${escapeHtml(instance.username)} builder</h1>
+    const { definition } = themeOf(instance);
+    const hub = definition.structure === "hub";
+    const header = hub
+      ? hubTopbarHtml({ authed: true, builder: true }) +
+        hubIntroHtml(instance, definition, { title: `${instance.username} builder` })
+      : `<h1>${escapeHtml(instance.username)} builder</h1>
 <p>
 <span class="chip">${instance.encrypted ? "▣ encrypted" : "□ unencrypted"}</span>
 <span class="chip">${instance.publicView ? "◎ public view on" : "◉ public view off"}</span>
 <a class="chip" href="/">▸ dashboard</a>
-</p>
-<section id="dashboard">${rendered}</section>
+</p>`;
+    return `<!doctype html>
+<html lang="en"${hub ? ' data-theme="hub" data-palette="" data-font="gohu"' : ""}><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtml(instance.username)} builder</title>
+${ogHead(origin, "dashboard grammar", "a dashboard is a document: units, builder, templates, mcp, split-field encryption.")}
+${themeHeadHtml(definition)}
+${pageStyleHtml(definition)}</head>
+<body ${bodyAttrs(definition)}><main>
+${header}
+<div id="theme-preview"><section id="dashboard">${rendered}</section></div>
+<style id="theme-preview-style"></style>
+
+${themeEditorHtml(instance)}
 
 <h2>providers</h2>
 <p class="muted">data sources for unit bindings. credentials are references only
@@ -1581,6 +2246,8 @@ document.getElementById("auth-bridge").addEventListener("change", async (event) 
   } catch (err) { msg(String(err.message || err)); }
 });
 refreshTasks(); refreshBuilder(); refreshTokens(); refreshPasskeys(); refreshAudit(); refreshOverlay(); refreshProviders();
+${dashboardClientScript()}
+${themeEditorScript()}
 </script>
 </main></body></html>`;
   }
@@ -1592,17 +2259,34 @@ refreshTasks(); refreshBuilder(); refreshTokens(); refreshPasskeys(); refreshAud
       presentTask(instance, row, { includeCipher: false }))))
       .map(({ content, contentCipher, ...meta }) => meta);
     const rendered = await renderSection(instance, tasks, "public");
-    return `<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${escapeHtml(instance.username)} dashboard</title>
-${ogHead(origin, "dashboard grammar", "a dashboard is a document: units, builder, templates, mcp, split-field encryption.")}
-<style>${css}</style></head>
-<body><main>
-<h1>${escapeHtml(instance.username)} dashboard</h1>
+    const { definition } = themeOf(instance);
+    const hub = definition.structure === "hub";
+    // public view: pet yes, selector no (oz ruling for this slice;
+    // the original readonly selector sheet is a named delta).
+    const header = hub
+      ? hubTopbarHtml({}) + hubIntroHtml(instance, definition, { pet: true })
+      : `<h1>${escapeHtml(instance.username)} dashboard</h1>
 <p><span class="chip">◎ public view</span>
-<span class="chip">${instance.encrypted ? "▣ encrypted content stays encrypted" : "□ unencrypted"}</span></p>
-${rendered}
+<span class="chip">${instance.encrypted ? "▣ encrypted content stays encrypted" : "□ unencrypted"}</span></p>`;
+    const footer = hub
+      ? `<footer><span class="chip">◎ public view</span>` +
+        `<span class="chip">${instance.encrypted ? "▣ encrypted content stays encrypted" : "□ unencrypted"}</span>` +
+        `<span>a snapshot of your day · rendered from the grammar doc</span></footer>`
+      : "";
+    return `<!doctype html>
+<html lang="en"${hub ? ' data-theme="hub" data-palette="" data-font="gohu"' : ""}><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtml(instance.grammarDoc?.title || instance.username + " dashboard")}</title>
+${ogHead(origin, "dashboard grammar", "a dashboard is a document: units, builder, templates, mcp, split-field encryption.")}
+${themeHeadHtml(definition)}
+${pageStyleHtml(definition)}</head>
+<body ${bodyAttrs(definition)}><main>
+${header}
+<section id="dashboard">${rendered}</section>
+${footer}
+<script>
+${dashboardClientScript({ dispatch: false })}
+</script>
 </main></body></html>`;
   }
 
@@ -1629,6 +2313,16 @@ ${rendered}
         if (!existsSync(OG_IMAGE_PATH)) return new Response("no og image", { status: 404 });
         return new Response(readFileSync(OG_IMAGE_PATH),
           { headers: { "content-type": "image/png", "cache-control": "public, max-age=86400" } });
+      }
+      if (path === "/pet.js" && method === "GET") {
+        if (!existsSync(PET_JS_PATH)) return new Response("no pet", { status: 404 });
+        return new Response(readFileSync(PET_JS_PATH, "utf8"),
+          { headers: { "content-type": "text/javascript; charset=utf-8", "cache-control": "public, max-age=300" } });
+      }
+      if (path === "/theme-catalogue.css" && method === "GET") {
+        if (!existsSync(THEME_CATALOGUE_PATH)) return new Response("no catalogue", { status: 404 });
+        return new Response(readFileSync(THEME_CATALOGUE_PATH, "utf8"),
+          { headers: { "content-type": "text/css; charset=utf-8", "cache-control": "public, max-age=300" } });
       }
       if (path === "/login" && method === "GET") return html(loginPage("", originFor(url, req)));
 
@@ -2062,6 +2756,24 @@ ${rendered}
         return json({ doc: setDoc(actor, body.doc ?? body, "dashboard.put") });
       }
 
+      if (path === "/api/theme" && method === "GET") {
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId });
+        if (denied) return denied;
+        return json(themePayload(actor));
+      }
+      if (path === "/api/theme" && method === "PUT") {
+        const body = await readBody(req);
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId });
+        if (denied) return denied;
+        return json(setTheme(actor, body));
+      }
+      if (path === "/api/theme/preview" && method === "POST") {
+        const body = await readBody(req);
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId });
+        if (denied) return denied;
+        return json(previewTheme(body));
+      }
+
       if (path === "/api/tasks" && method === "GET") {
         const denied = guard(actor, { classes: ["task"], namedInstanceId });
         if (denied) return denied;
@@ -2416,6 +3128,38 @@ if (import.meta.main) {
     const { provisionOzProd } = await import("./prod.js");
     const instance = await provisionOzProd(store, { passcode });
     console.log(`provisioned oz (${instance.id}) unencrypted publicView=true units=${instance.grammarDoc.panes[0].units.length}`);
+  } else if (args[0] === "apply-oz-prod-style") {
+    // visual parity for the already-provisioned canonical oz tenant:
+    // shell.theme hub + page title, idempotent, audited. run with the
+    // unit stopped (or accept the store backup rotation) so the
+    // running server does not overwrite the change on its next save.
+    const { applyOzProdStyle } = await import("./prod.js");
+    const result = applyOzProdStyle(store);
+    console.log(`oz prod style: changed=${result.changed} theme=${result.after.theme} title=${result.after.title}`);
+  } else if (args[0] === "set-theme") {
+    // bun src/server.js set-theme <username> <default|hub>
+    // operator rollback/apply for a built-in theme; custom
+    // definitions go through the builder editor or PUT /api/theme.
+    const username = args[1];
+    const themeName = args[2];
+    if (!username || !themeName) {
+      console.error("usage: bun src/server.js set-theme <username> <default|hub>");
+      process.exit(1);
+    }
+    const instance = store.getByUsername(username);
+    if (!instance) { console.error(`no such tenant: ${username}`); process.exit(1); }
+    const { definition } = resolveTheme(themeName);
+    const doc = structuredClone(instance.grammarDoc);
+    doc.shell = { ...(doc.shell || {}), theme: themeName };
+    instance.grammarDoc = doc;
+    instance.audit = instance.audit || [];
+    instance.audit.push({
+      id: `aud_theme_${Date.now().toString(36)}`,
+      ts: new Date().toISOString(), actor: "system",
+      action: "theme.set.cli", detail: { name: definition.name, structure: definition.structure },
+    });
+    store.save();
+    console.log(`theme for ${username}: ${definition.name} (${definition.structure} structure)`);
   } else if (args[0] === "seed-demo") {
     // public demo provisioning: synthetic demo tenant only, passcode from
     // DEMO_PASSCODE env (never printed, verifier-only at rest). no oz

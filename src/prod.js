@@ -7,7 +7,11 @@
 //    polarity per axis; tenant taxonomy is settings data, not code).
 // 2. affect (authed-only) + crossword units are added so nothing the
 //    canonical dashboard shows regresses in the flip.
-// 3. provider instance state + auth bridge config are installed:
+// 3. visual parity: shell.theme "hub" (the site language — halftone,
+//    hard shadows, gohu, pet, catalogue selector) and the dashboard
+//    title oz's page carries. style is part of the grammar contract;
+//    templates/demo stay default, Joe does not inherit this.
+// 4. provider instance state + auth bridge config are installed:
 //    dashboard-feed public/authed ready via server-env credential refs
 //    (refs only, never values), auth bridge to the existing dashboard
 //    api so oz's current passcode keeps working (no lockout).
@@ -31,6 +35,11 @@ export const OZ_AXES = [
 
 export function ozProdDoc() {
   let doc = ozParityDoc();
+  doc.title = "oz's muse dash";
+  doc.shell = { ...(doc.shell || {}), theme: "hub" };
+  for (const pane of doc.panes || [])
+    for (const unit of pane.units || [])
+      if (unit.id === "checkins") unit.title = "the battery";
   doc = setSettings(doc, "checkins", { axes: OZ_AXES, max: 10, limit: 60, recent: 5 });
   doc = setSettings(doc, "streak-hero", { label: "days sober" });
   doc = addUnit(doc, "today", {
@@ -93,4 +102,41 @@ export async function provisionOzProd(store, { passcode } = {}) {
   instance.authBridge = ozAuthBridge();
   store.save();
   return instance;
+}
+
+/** apply the prod visual style to an already-provisioned oz tenant
+ * (provisioning no-ops on an existing store, so the live doc needs
+ * this explicit, idempotent update). sets shell.theme "hub" and the
+ * page title, validates the whole doc, audits, saves. returns what
+ * changed; running it twice changes nothing the second time.
+ * rollback: set shell.theme back to "default" (builder theme
+ * editor or PUT /api/theme) — content is untouched either way. */
+export function applyOzProdStyle(store) {
+  const instance = store.getByUsername("oz");
+  if (!instance) throw new Error("oz tenant is not provisioned in this store");
+  const doc = structuredClone(instance.grammarDoc);
+  const before = { theme: doc.shell?.theme ?? null, title: doc.title };
+  doc.title = "oz's muse dash";
+  doc.shell = { ...(doc.shell || {}), theme: "hub" };
+  let renamed = false;
+  for (const pane of doc.panes || [])
+    for (const unit of pane.units || [])
+      if (unit.id === "checkins" && unit.title !== "the battery") {
+        unit.title = "the battery"; renamed = true;
+      }
+  validateGrammarDoc(doc, { registry: globalRegistry, overlay: ozOverlay });
+  const changed = before.theme !== "hub" || before.title !== doc.title || renamed;
+  if (changed) {
+    instance.grammarDoc = doc;
+    instance.audit = instance.audit || [];
+    instance.audit.push({
+      id: `aud_style_${Date.now().toString(36)}`,
+      ts: new Date().toISOString(),
+      actor: "system",
+      action: "theme.apply_prod_style",
+      detail: { from: before, to: { theme: "hub", title: doc.title } },
+    });
+    store.save();
+  }
+  return { changed, before, after: { theme: "hub", title: doc.title } };
 }
