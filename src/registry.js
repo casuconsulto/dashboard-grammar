@@ -338,7 +338,7 @@ function upcomingList(data, settings = {}) {
       // its own line with direction pill, fallback last. stacked,
       // never column-bunched flex.
       const legs = legRows.map((leg) =>
-        `<div class="dg-tv-leg"><span class="dg-tv-dir">${esc(leg?.label ?? "leg")}</span>` +
+        `<div class="dg-tv-leg"><span class="dg-tv-dir">${esc(statusLabel(leg?.status === "unverified" ? "warn" : "reference", leg?.label ?? "leg"))}</span>` +
         `<span>${esc(leg?.text ?? "")}</span></div>`).join("");
       return `<li class="dg-tv-row" ${searchAttrs(`${titleOf(r)} ${detailOf(r)} ${when}`)}>` +
         `<div class="dg-tv-top"><span class="dg-tv-name">${esc(titleOf(r))}</span>` +

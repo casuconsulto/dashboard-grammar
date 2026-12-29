@@ -101,7 +101,7 @@ describe("parity rendering on synthetic data", () => {
     // status + priority are glyph + text, never color alone.
     expect(html).toContain("◆ needs you");
     expect(html).toContain("▲ high priority");
-    expect(html).toContain("◆ back: bus time couldn"); // warn glyph + words, not color
+    expect(html).toContain("◆ back"); expect(html).toContain("bus time couldn"); // warn glyph + words, not color
   });
 
   test("no private taxonomy or values leak into the parity surface", () => {
@@ -175,7 +175,7 @@ describe("generalized units", () => {
     expect(work).toContain("◆ stalled: on input");
     const upcoming = renderComponent("upcoming",
       [{ title: "trip", when: "17:30", legs: [{ label: "back", text: "unknown", status: "unverified" }] }]);
-    expect(upcoming).toContain("◆ back: unknown");
+    expect(upcoming).toContain("◆ back"); expect(upcoming).toContain("unknown");
     const chips = renderComponent("chip-row", [{ label: "a" }, { label: "b" }, { label: "c" }], { limit: 2 });
     expect(chips).toContain("+ 1 more");
     const digest = renderComponent("digest-list",
