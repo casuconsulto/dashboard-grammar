@@ -872,7 +872,7 @@ const HUB_FRAGMENT_CSS = `
 § .dg-hero-label{font-size:clamp(20px,2.4vw,28px);font-weight:600;letter-spacing:-.5px;line-height:1.1;color:var(--dg-ink)}
 § .dg-hero-secondary{margin-left:auto;border:none;padding:0;font-size:16px;font-weight:700;color:var(--dg-ink);white-space:normal}
 § .dg-hero .dg-row-detail{flex:1 1 100%;font-size:12.5px}
-§ .dg-readout{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:14px 0}
+§ .dg-chip-row.dg-readout{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin:14px 0}
 § .dg-readout-cell{display:block;border:var(--dg-border-width) solid var(--dg-line);background:var(--dg-card);border-radius:var(--dg-radius-card);box-shadow:var(--dg-shadow-card);padding:14px;min-height:0;font-weight:400}
 § .dg-readout-value{display:block;font-size:2.4rem;line-height:1;font-family:var(--dg-font-display);color:var(--dg-ok)}
 § .dg-readout-cell:nth-child(2) .dg-readout-value{color:var(--dg-warn)}
