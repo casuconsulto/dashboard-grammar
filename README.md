@@ -15,11 +15,16 @@ shell contract); everything else goes to the grammar. the synthetic
 demo preview stays at
 https://dashboard-grammar.preview.casuconsulto.click (`:8155`).
 canonical rolled back to old dash 2026-12-29 (parity not signed
-off); preview now also carries oz tenant (live producer feed,
-hub theme, public view OFF, login-only) for parity signoff
-against his own data — `provision-oz-preview`, auth bridge +
-bootstrap verifier, preview env assembled by driver same token
-sources as canonical. Joe is not provisioned.
+off), then re-flipped to prod 2026-12-30 ~02:47 cst (oz: flip
+to prod, Joe/Patch start building their own, feedback wanted).
+old pre-grammar dash preserved as legacy memorial/fallback at
+https://dashboard.casuconsulto.click/legacy (caddy path-split to
+host-router :8145, live api data; /api/dashboard/*, /assets/*,
+exact /view also stay old-stack). preview also carries oz tenant
+(live producer feed, hub theme, public view OFF, login-only).
+Joe provisioning prepped caveats-first, stops at credential
+handoff (~/workspace/dash-refresh/joe-provisioning-2026-12-30.md);
+not provisioned until oz/joe complete that step.
 
 repo: https://github.com/casuconsulto/dashboard-grammar
 registry: `casu registry get dashboard-grammar` (record in
