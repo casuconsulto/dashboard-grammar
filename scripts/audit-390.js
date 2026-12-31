@@ -8,7 +8,10 @@
 //   visible element extends past the right edge (overflow = 0).
 // - status is never color alone (spot check): status/priority chips
 //   and pills carry glyph + text.
-// - autocomplete is never "off"; login keeps username/current-password.
+// - autocomplete is never "off". login is the IdP redirect now
+//   (unified auth slice 2): the audit drives a synthetic IdP and
+//   audits the tenant picker + unlock pages instead of a local
+//   passcode form.
 //
 // run: bun scripts/audit-390.js   (CHROME_BIN overrides chrome lookup)
 // exit 0 = clean, 1 = findings, 2 = no chrome binary found.
@@ -19,6 +22,7 @@ import { join } from "node:path";
 import { Store } from "../src/store.js";
 import { createApp } from "../src/server.js";
 import { seedDemo, DEMO_CREDENTIALS } from "../demo/seed.js";
+import { makeSyntheticIdp, TEST_CLIENT } from "../tests/oidc-helper.js";
 
 export const VIEWPORT = { width: 390, height: 844 };
 
@@ -154,7 +158,12 @@ export async function runAudit({ chromeBin = findChrome() } = {}) {
     oz.grammarDoc.title = "oz's muse dash";
     oz.grammarDoc.shell = { ...(oz.grammarDoc.shell || {}), theme: "hub" };
   }
-  const app = await createApp({ store });
+  const idp = await makeSyntheticIdp();
+  idp.register("demo", idp.memberScopes(store, "demo"));
+  idp.register("oz", ["*:*"]);
+  idp.register("nobody", ["dashboard:builder:use"]);
+  const app = await createApp({ store, oidc: TEST_CLIENT,
+    fetchImpl: idp.fetchImpl });
   const server = Bun.serve({ port: 0, fetch: app.fetch });
   const base = `http://127.0.0.1:${server.port}`;
   const { proc, cdp } = await launchChrome(chromeBin);
@@ -179,24 +188,55 @@ export async function runAudit({ chromeBin = findChrome() } = {}) {
       pages.push({ name, path, ...probe, findings, ok: findings.length === 0 });
     };
 
-    await auditPage("login", "/login");
-    const login = pages[pages.length - 1];
-    if (login.usernameAutocomplete !== "username") login.findings.push("username autocomplete missing"), login.ok = false;
-    if (login.passcodeAutocomplete !== "current-password") login.findings.push("passcode autocomplete missing"), login.ok = false;
+    const loginAs = async (username, unlockSecret) => {
+      const login = await fetch(`${base}/login`, { redirect: "manual" });
+      const authorize = new URL(login.headers.get("location"));
+      const code = idp.issueCode(username, {
+        nonce: authorize.searchParams.get("nonce"),
+        challenge: authorize.searchParams.get("code_challenge"),
+        scope: authorize.searchParams.get("scope"),
+      });
+      const pending = (login.headers.getSetCookie() || [])
+        .find((c) => c.includes("_pending="));
+      const callback = await fetch(
+        `${base}/auth/callback?code=${code}&state=${authorize.searchParams.get("state")}`,
+        { redirect: "manual",
+          headers: { cookie: pending.split(";")[0] } });
+      if (callback.status !== 303)
+        throw new Error(`audit login failed for ${username}: ${callback.status}`);
+      const cookie = (callback.headers.getSetCookie() || [])
+        .find((c) => c.startsWith("__Host-dg_session=")).split(";")[0];
+      const [cookieName, cookieValue] = cookie.split(/=(.*)/s).slice(0, 2);
+      await cdp.call("Network.setCookie",
+        { name: cookieName, value: cookieValue, url: base,
+          secure: true, path: "/" });
+      if (unlockSecret) {
+        const me = await (await fetch(`${base}/api/me`,
+          { headers: { cookie } })).json();
+        if (!me.keyLocked) return cookie; // unencrypted tenant
+        const unlock = await fetch(`${base}/unlock`, {
+          method: "POST", redirect: "manual",
+          headers: { cookie,
+            "content-type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams(
+            { secret: unlockSecret, csrf: me.csrfToken }).toString(),
+        });
+        if (unlock.status !== 303)
+          throw new Error(`audit unlock failed for ${username}: ${unlock.status}`);
+      }
+      return cookie;
+    };
 
+    await loginAs("nobody");
+    await auditPage("tenant picker (no grant)", "/");
     for (const [name, creds] of [["demo", DEMO_CREDENTIALS.demo],
                                  ["oz parity", DEMO_CREDENTIALS.oz]]) {
-      const res = await fetch(`${base}/login`, {
-        method: "POST", headers: { "content-type": "application/json" },
-        body: JSON.stringify(creds),
-      });
-      if (!res.ok) throw new Error(`audit login failed for ${creds.username}: ${res.status}`);
-      const cookie = (res.headers.get("set-cookie") || "").split(";")[0];
-      const [cookieName, cookieValue] = cookie.split(/=(.*)/s).slice(0, 2);
-      await cdp.call("Network.setCookie", { name: cookieName, value: cookieValue, url: base });
+      await loginAs(creds.username, creds.passcode);
       await auditPage(`${name} dashboard`, "/");
       await auditPage(`${name} builder`, "/builder");
     }
+    await loginAs("demo");
+    await auditPage("unlock", "/unlock");
     await auditPage("public view oz", "/view/oz");
   } finally {
     proc.kill();
