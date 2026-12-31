@@ -1,5 +1,5 @@
 // provider layer + prod flip tests: mapping, public-scope safety,
-// binding validation, stale-marked failure, auth bridge, builder split,
+// binding validation, stale-marked failure, IdP login, builder split,
 // dispatch proxy, store hardening, forwarded-proto. synthetic data only.
 import { describe, test, expect } from "bun:test";
 import { mkdtempSync, readdirSync, readFileSync, existsSync } from "node:fs";
@@ -12,6 +12,7 @@ import {
   resolveBindings, scrubPublic, validateBindings, _clearProviderCache,
 } from "../src/providers.js";
 import { ozProdDoc, provisionOzProd, provisionOzPreview } from "../src/prod.js";
+import { makeSyntheticIdp, loginAs, TEST_CLIENT } from "./oidc-helper.js";
 
 const PAYLOAD = {
   profile: { name: "oz", dateLabel: "Tuesday" },
@@ -180,7 +181,7 @@ describe("binding validation + resolution", () => {
 });
 
 describe("preview oz tenant (parity signoff vs live data)", () => {
-  test("same doc/providers/bridge, public view off, hub theme", async () => {
+  test("same doc/providers, public view off, hub theme", async () => {
     const store = new Store();
     const instance = await provisionOzPreview(store, { passcode: "bootstrap-pass-1" });
     expect(instance.username).toBe("oz");
@@ -188,27 +189,25 @@ describe("preview oz tenant (parity signoff vs live data)", () => {
     expect(instance.encrypted).toBe(false);
     expect(instance.grammarDoc.shell.theme).toBe("hub");
     expect(instance.providers["dashboard-feed-authed"].state).toBe("ready");
-    expect(instance.authBridge.enabled).toBe(true);
+    expect(instance.authBridge).toBeUndefined(); // bridge retired by unified auth
     expect(instance.tasks.length).toBe(0);
   });
 });
 
-describe("prod app: bridge, builder split, public view, dispatch", () => {
-  test("full surface on synthetic feed + mock old-api bridge", async () => {
+describe("prod app: IdP login, builder split, public view, dispatch", () => {
+  test("full surface on synthetic feed + synthetic IdP", async () => {
     _clearProviderCache();
     const store = new Store();
     const instance = await provisionOzProd(store, { passcode: "bootstrap-pass-1" });
     expect(instance.publicView).toBe(true);
     expect(instance.tasks.length).toBe(0); // no synthetic rows
     const calls = [];
+    const idp = await makeSyntheticIdp();
+    idp.register("oz", ["*:*"], ["admin"]);
     const fetchImpl = async (url, init = {}) => {
       calls.push({ url: String(url), init });
-      if (String(url).includes("/api/dashboard/auth")) {
-        const body = JSON.parse(init.body);
-        return new Response(JSON.stringify({ ok: body.passcode === "existing-passcode" }),
-          { status: body.passcode === "existing-passcode" ? 200 : 401,
-            headers: { "content-type": "application/json" } });
-      }
+      if (String(url).startsWith("https://auth.test.invalid"))
+        return idp.fetchImpl(url, init);
       if (String(url).includes("/producer-feed")) {
         const scope = new URL(url).searchParams.get("scope");
         const data = structuredClone(PAYLOAD);
@@ -228,26 +227,23 @@ describe("prod app: bridge, builder split, public view, dispatch", () => {
     };
     const env = { DASHBOARD_PRODUCER_TOKEN: "feed-token",
       TASKS_BRIDGE_TOKEN: "bridge-token", TASKS_READ_TOKEN: "read-token" };
-    const app = await createApp({ store, env, fetchImpl });
+    const app = await createApp({ store, env, fetchImpl, oidc: { ...TEST_CLIENT } });
+    let csrf = null;
     const req = (path, { method = "GET", body, cookie, headers = {} } = {}) =>
       app.fetch(new Request(`http://127.0.0.1:8156${path}`, {
         method, headers: { ...(body ? { "content-type": "application/json" } : {}),
-          ...(cookie ? { cookie } : {}), ...headers },
+          ...(cookie ? { cookie } : {}),
+          ...(cookie && csrf ? { "x-csrf-token": csrf } : {}), ...headers },
         body: body ? JSON.stringify(body) : undefined }));
 
-    // wrong passcode refused by both local verifier and bridge
-    let res = await req("/login", { method: "POST", body: { username: "oz", passcode: "wrong" } });
-    expect(res.status).toBe(401);
-    // existing passcode via bridge, forwarded https -> Secure cookie + og https
-    res = await req("/login", { method: "POST",
-      body: { username: "oz", passcode: "existing-passcode" },
-      headers: { "x-forwarded-proto": "https", "x-forwarded-host": "dashboard.casuconsulto.click" } });
-    expect(res.status).toBe(200);
-    expect(res.headers.get("set-cookie")).toContain("Secure");
-    const cookie = res.headers.get("set-cookie").split(";")[0];
-    // bootstrap passcode also works locally
-    res = await req("/login", { method: "POST", body: { username: "oz", passcode: "bootstrap-pass-1" } });
-    expect(res.status).toBe(200);
+    // passcode login door gone; IdP login lands oz on his tenant
+    let res = await req("/login", { method: "POST", body: { username: "oz", passcode: "bootstrap-pass-1" } });
+    expect(res.status).toBe(410);
+    const login = await loginAs(app, idp, "oz");
+    const cookie = login.cookie;
+    csrf = login.csrf;
+    expect(login.me.instanceId).toBe(instance.id);
+    expect(cookie).toContain("__Host-dg_session=");
 
     // dashboard clean of builder; builder session-gated with providers
     res = await req("/", { cookie, headers: { "x-forwarded-proto": "https", "x-forwarded-host": "dashboard.casuconsulto.click" } });
@@ -258,12 +254,13 @@ describe("prod app: bridge, builder split, public view, dispatch", () => {
     expect(dash).not.toContain("mint token");
     expect(dash).toContain('content="https://dashboard.casuconsulto.click/og.png"');
     res = await req("/builder");
-    expect(res.status).toBe(401);
+    expect(res.status).toBe(303); // IdP redirect
     res = await req("/builder", { cookie });
     const builder = await res.text();
     expect(builder).toContain("providers");
-    expect(builder).toContain("change passcode");
-    expect(builder).toContain("enroll passkey");
+    expect(builder).not.toContain("change passcode");
+    expect(builder).not.toContain("enroll passkey");
+    expect(builder).toContain("auth.casuconsulto.click");
 
     // public view: public-scope only, no affect/request/dispatch/private note
     res = await req("/view/oz");
@@ -300,16 +297,12 @@ describe("prod app: bridge, builder split, public view, dispatch", () => {
     expect(instance.audit.some((a) => a.action === "dispatch.request")).toBe(true);
     expect(JSON.stringify(instance.audit)).not.toContain("do the thing");
 
-    // change passcode sets local verifier; bridge can then be disabled
+    // removed doors stay removed
     res = await req("/api/change-passcode", { method: "POST", cookie,
       body: { passcode: "new-local-pass-1" } });
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(410);
     res = await req("/api/auth-bridge", { method: "POST", cookie, body: { enabled: false } });
-    expect(res.status).toBe(200);
-    res = await req("/login", { method: "POST", body: { username: "oz", passcode: "existing-passcode" } });
-    expect(res.status).toBe(401); // bridge off, old passcode dead
-    res = await req("/login", { method: "POST", body: { username: "oz", passcode: "new-local-pass-1" } });
-    expect(res.status).toBe(200);
+    expect(res.status).toBe(410);
     _clearProviderCache();
   });
 });

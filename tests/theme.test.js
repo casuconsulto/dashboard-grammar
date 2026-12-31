@@ -22,6 +22,10 @@ import { ozParityDoc, ozParityData, ozOverlay, demoDoc, demoData } from "../demo
 import { ozProdDoc, applyOzProdStyle } from "../src/prod.js";
 import { Store, provisionInstance } from "../src/store.js";
 import { createApp } from "../src/server.js";
+import { makeSyntheticIdp, loginAs, TEST_CLIENT } from "./oidc-helper.js";
+const csrfByCookie = new Map();
+let idp;
+
 
 const JOE_THEME = {
   version: 1,
@@ -226,6 +230,7 @@ describe("theme api + pages", () => {
     const headers = {};
     if (body !== undefined) headers["content-type"] = "application/json";
     if (cookie) headers.cookie = cookie;
+    if (cookie && csrfByCookie.has(cookie)) headers["x-csrf-token"] = csrfByCookie.get(cookie);
     if (token) headers.authorization = `Bearer ${token}`;
     return app.fetch(new Request(`http://localhost${path}`, {
       method, headers,
@@ -233,9 +238,11 @@ describe("theme api + pages", () => {
     }));
   };
   const login = async (username, passcode) => {
-    const res = await req("/login", { method: "POST", body: { username, passcode } });
-    expect(res.status).toBe(200);
-    return (res.headers.get("set-cookie") || "").split(";")[0];
+    idp.register(username, idp.memberScopes(store, username), ["member"]);
+    const { cookie, csrf } = await loginAs(app, idp, username,
+      { unlockSecret: passcode });
+    csrfByCookie.set(cookie, csrf);
+    return cookie;
   };
 
   beforeAll(async () => {
@@ -249,7 +256,8 @@ describe("theme api + pages", () => {
       username: "joe", passcode: "joe-passcode-1234", encrypted: false,
       publicView: false, grammarDoc: demoDoc(),
     });
-    app = await createApp({ store });
+    idp = await makeSyntheticIdp();
+    app = await createApp({ store, fetchImpl: idp.fetchImpl, oidc: { ...TEST_CLIENT } });
     ozCookie = await login("oz", "oz-passcode-1234");
     joeCookie = await login("joe", "joe-passcode-1234");
   });
@@ -274,9 +282,8 @@ describe("theme api + pages", () => {
     expect(pub).toContain('id="themeBtn"');
     expect(pub).not.toContain('id="customizeBtn"');
 
-    const loginPage = await (await req("/login")).text();
-    expect(loginPage).not.toContain("theme-hub");
-    expect(loginPage).not.toContain("data-casu-pet");
+    const loginRes = await req("/login");
+    expect(loginRes.status).toBe(303); // IdP redirect, no local page
 
     const joeDash = await (await req("/", { cookie: joeCookie })).text();
     expect(joeDash).toContain('class="theme-default"');
@@ -356,7 +363,7 @@ describe("theme api + pages", () => {
     expect(builder).toContain('id="theme-bindings"');
     expect(builder).toContain("/api/theme/preview");
     expect(builder).toContain('id="theme-preview"');
-    expect((await req("/builder")).status).toBe(401);
+    expect((await req("/builder")).status).toBe(303); // IdP redirect
   });
 
   test("applyOzProdStyle updates a pre-style live doc idempotently", async () => {

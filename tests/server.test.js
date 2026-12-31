@@ -1,5 +1,5 @@
 // dashboard grammar v1, slice c tests. run: bun test tests/server.test.js
-// covers: login wrong passcode 401, cross-tenant refused, token class
+// covers: IdP login + unlock, cross-tenant refused, token class
 // filtering (rest + mcp tools/list + tools/call), audit written, host store
 // holds no plaintext content and no instance key, public view default off,
 // token shown once / hash-only, agent key unwrap, unencrypted same-path.
@@ -15,6 +15,10 @@ import {
   sha256Hex,
 } from "../src/crypto.js";
 import { seedDemo } from "../demo/seed.js";
+import { makeSyntheticIdp, loginAs, TEST_CLIENT } from "./oidc-helper.js";
+const csrfByCookie = new Map();
+let idp;
+
 
 const SECRET_TITLE = "unique-secret-title-7f3a";
 const SECRET_BODY = "unique-secret-body-9c1e";
@@ -30,6 +34,7 @@ function req(path, { method = "GET", body, cookie, token } = {}) {
   const headers = {};
   if (body !== undefined) headers["content-type"] = "application/json";
   if (cookie) headers.cookie = cookie;
+  if (cookie && csrfByCookie.has(cookie)) headers["x-csrf-token"] = csrfByCookie.get(cookie);
   if (token) headers.authorization = `Bearer ${token}`;
   return app.fetch(new Request(`http://localhost${path}`, {
     method,
@@ -38,10 +43,14 @@ function req(path, { method = "GET", body, cookie, token } = {}) {
   }));
 }
 
+// IdP login (synthetic) + unlock with the former passcode, which
+// is now only the encrypted-content unlock secret.
 async function login(username, passcode) {
-  const res = await req("/login", { method: "POST", body: { username, passcode } });
-  const cookie = (res.headers.get("set-cookie") || "").split(";")[0];
-  return { res, cookie };
+  idp.register(username, idp.memberScopes(store, username), ["member"]);
+  const { cookie, csrf, callback } = await loginAs(app, idp, username,
+    { unlockSecret: passcode });
+  csrfByCookie.set(cookie, csrf);
+  return { res: callback, cookie };
 }
 
 async function mint(cookie, cls, label = "test") {
@@ -67,35 +76,35 @@ beforeAll(async () => {
     encrypted: true,
   });
   bob = b.instance;
-  app = await createApp({ store });
+  idp = await makeSyntheticIdp();
+  app = await createApp({ store, fetchImpl: idp.fetchImpl, oidc: { ...TEST_CLIENT } });
 });
 
 describe("login", () => {
-  test("wrong passcode is 401", async () => {
-    const { res } = await login("alice", "not-the-passcode");
-    expect(res.status).toBe(401);
-  });
-
-  test("unknown user is 401, same shape", async () => {
-    const { res } = await login("nobody", "whatever");
-    expect(res.status).toBe(401);
-  });
-
-  test("login page has username/current-password autocomplete, never off", async () => {
+  test("passcode login door is gone (410), /login redirects to IdP", async () => {
+    const post = await req("/login", { method: "POST",
+      body: { username: "alice", passcode: "alice-passcode-1" } });
+    expect(post.status).toBe(410);
     const res = await req("/login");
-    const text = await res.text();
-    expect(text).toContain('autocomplete="username"');
-    expect(text).toContain('autocomplete="current-password"');
-    expect(text).not.toContain('autocomplete="off"');
-    expect(text).toContain("use passkey");
+    expect(res.status).toBe(303);
+    expect(res.headers.get("location")).toContain("/authorize?");
+    expect(res.headers.get("location")).toContain("code_challenge_method=S256");
   });
 
-  test("right passcode logs in and binds the session to one instance", async () => {
-    const { res, cookie } = await login("alice", "alice-passcode-1");
-    expect(res.status).toBe(200);
+  test("wrong unlock secret is 401 after IdP login", async () => {
+    idp.register("alice", idp.memberScopes(store, "alice"), ["member"]);
+    const { cookie, csrf } = await loginAs(app, idp, "alice");
+    const res = await req("/unlock", { method: "POST", cookie,
+      body: { secret: "not-the-passcode", csrf } });
+    expect(res.status).toBe(401);
+  });
+
+  test("IdP login binds the session to one instance", async () => {
+    const { cookie } = await login("alice", "alice-passcode-1");
     const me = await (await req("/api/me", { cookie })).json();
     expect(me.instanceId).toBe(alice.id);
     expect(me.encrypted).toBe(true);
+    expect(me.principalUsername).toBe("alice");
   });
 });
 
@@ -310,7 +319,10 @@ describe("audit", () => {
     const { audit } = await res.json();
     const actions = audit.map((a) => a.action);
     expect(actions).toContain("login.success");
-    expect(actions).toContain("login.failed");
+    expect(actions).toContain("unlock.success");
+    // failed logins audit at the IdP now, not per-tenant
+    const loginAudit = audit.find((a) => a.action === "login.success");
+    expect(loginAudit.detail.principalId).toBe("principal-alice");
     expect(actions).toContain("task.create");
     expect(actions).toContain("token.mint");
     // audit carries metadata only, never content
@@ -338,14 +350,11 @@ describe("public view + unencrypted path + demo seed", () => {
     expect(summary.oz.encrypted).toBe(false);
     expect(summary.demo.taskCount).toBeGreaterThan(8);
 
-    const demoApp = await createApp({ store: demoStore });
-    const loginRes = await demoApp.fetch(new Request("http://localhost/login", {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ username: "oz", passcode: summary.oz.passcode }),
-    }));
-    expect(loginRes.status).toBe(200);
-    const cookie = (loginRes.headers.get("set-cookie") || "").split(";")[0];
+    const demoIdp = await makeSyntheticIdp();
+    demoIdp.register("oz", demoIdp.memberScopes(demoStore, "oz"), ["member"]);
+    const demoApp = await createApp({ store: demoStore,
+      fetchImpl: demoIdp.fetchImpl, oidc: { ...TEST_CLIENT } });
+    const { cookie } = await loginAs(demoApp, demoIdp, "oz");
     const tasksRes = await demoApp.fetch(new Request("http://localhost/api/tasks", { headers: { cookie } }));
     const { tasks } = await tasksRes.json();
     expect(tasks.some((t) => t.content?.title?.includes("example"))).toBe(true);
@@ -355,14 +364,10 @@ describe("public view + unencrypted path + demo seed", () => {
     expect(demoStore.serialize()).not.toContain("project lighthouse");
   });
 
-  test("passkey options endpoint returns a webauthn shape; enroll is session-only", async () => {
+  test("per-host passkey ceremony is removed (410)", async () => {
     const res = await req("/api/passkey/options", { method: "POST", body: { username: "alice" } });
-    expect(res.status).toBe(200);
-    const options = await res.json();
-    expect(options.challenge).toBeTruthy();
-    expect(options.pubKeyCredParams.length).toBeGreaterThan(0);
-    expect(options.authenticatorSelection.residentKey).toBe("required");
+    expect(res.status).toBe(410);
     const enroll = await req("/api/passkey/enroll", { method: "POST", body: {} });
-    expect(enroll.status).toBe(401);
+    expect(enroll.status).toBe(410);
   });
 });

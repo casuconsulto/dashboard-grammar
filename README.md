@@ -1,8 +1,11 @@
 # dashboard grammar v1
 
-one host, many tenants (instances). everyone logs in at the same path with
-username + passcode (plus a use-passkey button). manual provisioning only —
-there is no signup route. javascript/bun only, no dependencies.
+one host, many tenants (instances). identity is the IdP at
+auth.casuconsulto.click (unified auth, oidc-lite code+PKCE): /login
+redirects there, tenant access comes from scopes. manual tenant
+provisioning only — there is no signup route; a second human arrives
+by IdP invite + tenant scope grants. javascript/bun only, no
+dependencies.
 
 canonical since 2026-12-29 (oz: "i said promote to prod"):
 https://dashboard.casuconsulto.click is the grammar app surface
@@ -22,9 +25,11 @@ https://dashboard.casuconsulto.click/legacy (caddy path-split to
 host-router :8145, live api data; /api/dashboard/*, /assets/*,
 exact /view also stay old-stack). preview also carries oz tenant
 (live producer feed, hub theme, public view OFF, login-only).
-Joe provisioning prepped caveats-first, stops at credential
-handoff (~/workspace/dash-refresh/joe-provisioning-2026-12-30.md);
-not provisioned until oz/joe complete that step.
+Joe's tenant is not provisioned and no invite sent (2026-12-31):
+routing/isolation are built so the remaining steps are invite
+(scopes dashboard:builder:use + dashboard:tenant:<id>:read/write)
+and tenant provisioning. login at the dashboard host lands a
+one-tenant member on their dashboard.
 
 repo: https://github.com/casuconsulto/dashboard-grammar
 registry: `casu registry get dashboard-grammar` (record in
@@ -94,20 +99,21 @@ outside this host. provisioning also exists as a function:
 bun test
 ```
 
-`tests/auth.test.js` (slice b) drives a synthetic webauthn authenticator
-(es256 + rs256, attestation none) through the real enroll/verify
-endpoints: valid enroll+login, bad signature refused, wrong origin
-refused, cross-tenant credential refused, challenge replay refused,
-enroll challenge session-bound, revoked passkey dead; plus token expiry
-(default/custom bounds, expired refused on rest + mcp with audit, rotate).
+`tests/oidc.test.js` drives a synthetic IdP (real ES256 id_token +
+jwks, PKCE check) and synthetic principals through the real
+login/callback flow: landing by tenant grant, member A/B isolation,
+read-only grant, admin switch, unlock seam (existing secret unwraps,
+fresh tenant sets secret), old doors 410, csrf, fail-closed.
+`tests/auth.test.js` covers token expiry (default/custom bounds,
+expired refused on rest + mcp with audit, rotate) and removed doors.
 
-covers: wrong passcode 401, cross-tenant refused (session + token, rest +
-mcp), token class filtering (rest, mcp `tools/list`, mcp `tools/call`),
-audit written and tenant-readable, host store holds no plaintext task
-content and no instance key, wrong-key decrypt fails, agent key unwrap,
-public view default off / opt-in / never decrypts, token shown once and
-hash-only at rest, revocation, demo seed both configs, passkey options
-shape + honest 501.
+covers: cross-tenant refused (session + token, rest + mcp), token
+class filtering (rest, mcp `tools/list`, mcp `tools/call`), audit
+written and tenant-readable with principalId, host store holds no
+plaintext task content and no instance key, wrong-key decrypt fails,
+agent key unwrap, public view default off / opt-in / never decrypts,
+token shown once and hash-only at rest, revocation, demo seed both
+configs.
 
 ## how tenancy works
 
@@ -234,42 +240,52 @@ lowercase copy except proper nouns, `autocomplete="username"` /
 `autocomplete="current-password"` on login and never `autocomplete="off"`
 anywhere.
 
-## auth: passcode + passkey
+## auth: unified IdP + content unlock
 
-passcode is bootstrap and fallback: manual provisioning sets it, first
-login uses it, and it stays valid after passkey enrollment. passkey
-enrollment is session-only (builder ui, "enroll passkey on this
-device"), never anonymous and never by token.
+identity/tenant routing is always the IdP (spec unified-auth slice
+2, 2026-12-31). no local passcode login, no per-host passkey
+ceremony, no auth bridge — those doors answer 410.
 
-- per-host rp: the property host is the rp id (`PASSKEY_RP_ID` may name
-  a registrable suffix of the request host; `PASSKEY_ORIGIN` pins the
-  expected origin, default the request's own). origin allowlist is
-  exactly that own origin.
-- residentKey required, transports internal+hybrid, user verification
-  required, attestation `none` (the only format accepted), es256 and
-  rs256 credentials.
-- endpoints: `POST /api/passkey/enroll/options` + `POST
-  /api/passkey/enroll` (session), `POST /api/passkey/options` +
-  `POST /api/passkey/verify` (login; username optional — omit it for
-  the discoverable-credential flow), `GET /api/passkeys`,
-  `DELETE /api/passkeys/<id>` (session).
-- challenges are random, 5-minute, single-use (consumed pass or fail),
-  bound to the tenant and, for enrollment, to the issuing session.
-  credentials are stored per tenant instance, public material only; a
-  credential enrolled to one tenant cannot log in as, or be enrolled
-  under, another. assertion signatures, rp id hash, origin, uv flag
-  and sign-count monotonicity are all verified server-side.
-- enroll/login/revoke and their failures are audited
-  (`passkey.enroll`, `login.passkey.success`, `login.passkey.failed`,
-  `passkey.revoke`).
-- honest limit: a passkey session authenticates but does not unwrap
-  the instance key (no prf extension yet), so on encrypted instances
-  content stays ciphertext (`keyLocked: true` in the verify response)
-  until a passcode login unlocks it.
-- owed device check: oz enrolls a passkey on his phone and signs in
-  with it. synthetic-authenticator tests prove the ceremony math and
-  binding rules; they do not prove that device, and nothing here
-  claims they do.
+- flow: unauthed page -> 303 to auth.casuconsulto.click/authorize
+  (code + PKCE S256, state/nonce, signed pending cookie);
+  /auth/callback exchanges the code with the client secret,
+  verifies the id_token (ES256 jwks, iss/aud/exp/nonce), reads
+  granted scopes from userinfo, mints a 24h opaque server-side
+  property session (`__Host-dg_session`, principal + scopes +
+  csrf). clients: `dashboard` (prod) / `dashboard-preview`,
+  secret from `AUTH_CLIENT_DASHBOARD_SECRET` /
+  `AUTH_CLIENT_DASHBOARD_PREVIEW_SECRET` in the service env file.
+  unconfigured secret fails closed (503), never a local fallback.
+- scopes: `dashboard:tenant:<tenantId>:read|write` per member,
+  `dashboard:builder:use` for the builder/wiring surface,
+  `dashboard:tenants:admin` (or admin `*:*`) for tenant admin.
+  authorize asks builder + tenants-admin; concrete tenant grants
+  are discovered via userinfo (asking a tenant pattern would
+  grant admin only). session scopes are intersected with userinfo
+  grants. every gated route checks scope server-side; csrf on
+  cookie-session mutations; audit entries carry principalId.
+- landing: exactly one accessible tenant -> that dashboard;
+  admin -> own tenant + tenant admin list/switcher; several ->
+  picker listing only granted tenants; none -> honest no-grant
+  page. switching to a tenant outside your scopes is a 404,
+  indistinguishable from nonexistent. naming another instance
+  in a request is 403. member A cannot read member B's tenant —
+  proven with synthetic principals in tests/oidc.test.js.
+- encryption seam (named exception): a redirect login cannot
+  unwrap an encrypted tenant's instance key. after IdP login,
+  `/unlock` takes the tenant unlock secret (the former passcode;
+  same verifier + wrapped blob, existing data unwraps unchanged)
+  for encrypted content only. it is not a login door: it needs a
+  live IdP session holding the tenant scope, is rate-limited, and
+  the unwrapped key lives only in server memory for the session.
+  a fresh encrypted tenant with no wrapped key yet sets its
+  unlock secret at first login (refused if ciphertext already
+  exists). change it in the builder (re-wraps the key). the
+  alternative — server-held tenant key released after IdP auth —
+  was rejected: it would put the instance key on the host and
+  break the split-field model below. oz's tenant is unencrypted,
+  so no unlock step applies there.
+- old `dg_session` cookies are refused and cleared on sight.
 
 ## oz dash parity (slice a)
 
@@ -365,18 +381,6 @@ ceremonies are honest stubs recorded as needs-credentials). the
 general provider registry (more sources, ceremonies) is the next
 slice.
 
-## canonical auth (no lockout)
-
-oz's existing dashboard passcode logs in here through the auth
-bridge: when the local verifier fails, the server verifies against
-the existing api `POST /api/dashboard/auth` via loopback host-router
-(same rate limit). a local bootstrap verifier also exists
-(generated, held out of band). builder account section:
-change-passcode (sets the local verifier) + auth-bridge toggle —
-change the passcode, then the bridge can be turned off. passkey
-enrollment from the builder binds to the canonical rp. behind
-caddy, forwarded proto/host drive Secure cookies and https og urls.
-
 ## visual style: themes (2026-12-29)
 
 style is part of the grammar doc: `shell.theme` is a built-in name
@@ -468,13 +472,7 @@ grammar unit/store stay in place, unreachable, for re-flip.
   concurrent writers will still clobber — fine for v1 scale.
 - token values are bearer credentials: anyone holding one acts as that
   class on that instance until revoked or expired.
-- passkey login works against the synthetic authenticator in tests; the
-  real-device enrollment check on oz's phone is still owed (see auth
-  section), and a passkey session does not unlock encrypted content
-  until prf unwrapping exists.
 - canonical deployed 2026-12-29 via the deploy-budget driver
   (service channel, token observed live post-flip); preview demo
-  remains synthetic-only. oz's phone passkey enrollment on the
-  canonical rp is still owed (device check), and a passkey session
-  stays `keyLocked` on encrypted instances until prf unwrapping
-  exists. general provider ceremonies (oauth/vault) are stubs.
+  remains synthetic-only. general provider ceremonies (oauth/vault)
+  are stubs.

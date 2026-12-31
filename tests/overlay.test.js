@@ -9,6 +9,10 @@ import { createApp } from "../src/server.js";
 import { seedDemo, DEMO_CREDENTIALS } from "../demo/seed.js";
 import { normalizeOverlay, hydrateOverlay } from "../src/overlay.js";
 import { globalRegistry } from "../src/registry.js";
+import { makeSyntheticIdp, loginAs, TEST_CLIENT } from "./oidc-helper.js";
+const csrfByCookie = new Map();
+let idp;
+
 
 const fernCounter = {
   id: "fern:fern-counter",
@@ -26,6 +30,7 @@ function req(path, { method = "GET", body, cookie, token } = {}) {
   const headers = {};
   if (body !== undefined) headers["content-type"] = "application/json";
   if (cookie) headers.cookie = cookie;
+  if (cookie && csrfByCookie.has(cookie)) headers["x-csrf-token"] = csrfByCookie.get(cookie);
   if (token) headers.authorization = `Bearer ${token}`;
   return app.fetch(new Request(`http://localhost${path}`, {
     method, headers,
@@ -34,9 +39,11 @@ function req(path, { method = "GET", body, cookie, token } = {}) {
 }
 
 async function login(username, passcode) {
-  const res = await req("/login", { method: "POST", body: { username, passcode } });
-  expect(res.status).toBe(200);
-  return (res.headers.get("set-cookie") || "").split(";")[0];
+  idp.register(username, idp.memberScopes(store, username), ["member"]);
+  const { cookie, csrf } = await loginAs(app, idp, username,
+    { unlockSecret: passcode });
+  csrfByCookie.set(cookie, csrf);
+  return cookie;
 }
 
 async function mcp(token, name, args = {}) {
@@ -56,7 +63,8 @@ beforeAll(async () => {
   await provisionInstance(store, {
     username: "moss", passcode: "moss-passcode-1", encrypted: false,
   });
-  app = await createApp({ store });
+  idp = await makeSyntheticIdp();
+  app = await createApp({ store, fetchImpl: idp.fetchImpl, oidc: { ...TEST_CLIENT } });
 });
 
 describe("overlay persistence + validation rules", () => {
@@ -194,13 +202,11 @@ describe("seeded oz tenant renders parity server-side", () => {
     await seedDemo(demoStore);
     const oz = demoStore.getByUsername("oz");
     expect(oz.overlay.map((o) => o.id).sort()).toEqual(["oz:counter-hero", "oz:multi-axis-series"]);
-    const demoApp = await createApp({ store: demoStore });
-    const loginRes = await demoApp.fetch(new Request("http://localhost/login", {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify(DEMO_CREDENTIALS.oz),
-    }));
-    expect(loginRes.status).toBe(200);
-    const cookie = (loginRes.headers.get("set-cookie") || "").split(";")[0];
+    const demoIdp = await makeSyntheticIdp();
+    demoIdp.register("oz", demoIdp.memberScopes(demoStore, "oz"), ["member"]);
+    const demoApp = await createApp({ store: demoStore,
+      fetchImpl: demoIdp.fetchImpl, oidc: { ...TEST_CLIENT } });
+    const { cookie } = await loginAs(demoApp, demoIdp, "oz");
     const page = await (await demoApp.fetch(new Request("http://localhost/", {
       headers: { cookie },
     }))).text();
@@ -217,10 +223,9 @@ describe("deploy surface", () => {
   test("healthz, og tags + image, deploy-token 404 without file", async () => {
     const health = await (await req("/healthz")).json();
     expect(health).toMatchObject({ ok: true, service: "dashboard-grammar" });
-    const login = await (await req("/login")).text();
-    expect(login).toContain('property="og:image" content="http://localhost/og.png"');
-    expect(login).toContain('property="og:image:width" content="1200"');
-    expect(login).toContain('name="twitter:card" content="summary_large_image"');
+    const login = await req("/login");
+    expect(login.status).toBe(303); // IdP redirect, no local login page
+    expect(login.headers.get("location")).toContain("/authorize?");
     const og = await req("/og.png");
     expect(og.status).toBe(200);
     expect(og.headers.get("content-type")).toBe("image/png");

@@ -13,10 +13,11 @@
 //    hard shadows, gohu, pet, catalogue selector) and the dashboard
 //    title oz's page carries. style is part of the grammar contract;
 //    templates/demo stay default, Joe does not inherit this.
-// 4. provider instance state + auth bridge config are installed:
-//    dashboard-feed public/authed ready via server-env credential refs
-//    (refs only, never values), auth bridge to the existing dashboard
-//    api so oz's current passcode keeps working (no lockout).
+// 4. provider instance state is installed: dashboard-feed
+//    public/authed ready via server-env credential refs (refs only,
+//    never values). identity is the IdP (unified auth); the tenant
+//    passcode verifier is only the content unlock secret and oz's
+//    tenant is unencrypted, so no unlock step applies.
 // no synthetic task rows, no demo tenant, public view on.
 
 import { ozOverlay, ozParityDoc } from "../demo/seed.js";
@@ -69,16 +70,6 @@ export function ozProviderState() {
   };
 }
 
-export function ozAuthBridge() {
-  return {
-    enabled: true,
-    // existing dashboard api auth, loopback via host-router; the passcode
-    // is verified server-side there, never stored here.
-    url: "http://127.0.0.1:8145/api/dashboard/auth",
-    hostHeader: "dashboard.casuconsulto.click",
-  };
-}
-
 /** provision the oz tenant into a fresh store. passcode is the local
  * bootstrap verifier (generated, held out of band); oz's existing
  * passcode also works through the auth bridge. */
@@ -93,7 +84,6 @@ export async function provisionOz(store, { passcode, publicView } = {}) {
     overlay: ozOverlay,
   });
   instance.providers = ozProviderState();
-  instance.authBridge = ozAuthBridge();
   store.save();
   return instance;
 }

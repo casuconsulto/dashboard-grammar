@@ -1,11 +1,16 @@
 // dashboard grammar v1, slice c: server, tenancy, tokens/audit, builder ui.
 // javascript/bun only, no dependencies.
 //
-// ratified shape:
-// - one host, everyone logs in at the same path with username + passcode,
-//   plus a use-passkey button. manual provisioning only, no signup route.
-// - a session is bound to exactly one instance; naming another instance in
-//   any request is refused (403), for sessions and tokens alike.
+// shape (unified auth slice 2, 2026-12-31):
+// - identity is the IdP at auth.casuconsulto.click (oidc-lite code+PKCE,
+//   src/oidc.js). no local passcode login, no per-host passkey ceremony.
+//   manual tenant provisioning only, no signup route; a second human
+//   arrives by IdP invite + tenant scope grants, not by a local account.
+// - a session's active tenant is chosen from the principal's scopes
+//   (dashboard:tenant:<id>:read/write; dashboard:tenants:admin or *:*
+//   sees all). naming another instance in any request is refused
+//   (403), for sessions and tokens alike. tenant isolation is enforced
+//   server-side from scopes, never by hiding ui.
 // - public /view/<instanceId> is per-instance opt-in, default off, and never
 //   decrypts: metadata and counts only.
 // - split-field encryption: task title/body/notes are aes-gcm ciphertext in
@@ -25,15 +30,14 @@
 // minimal structural unit edits on doc.units; catalogue/render degrade to
 // empty/listing. adapter probing tolerates signature drift; see loadGrammar.
 //
-// passkeys (slice b): real webauthn enroll + verify, per-host rp id
-// (request host, or configured rpId as a registrable suffix of it),
-// residentKey required, transports internal+hybrid, user verification
-// required, attestation none. enrollment is session-only; challenges are
-// single-use and bound to tenant (and session, for enrollment). passcode
-// stays bootstrap/fallback. a passkey session does not unwrap the instance
-// key (no prf yet) — encrypted content stays ciphertext until passcode
-// login. owed device check: oz enrolls on his phone; synthetic
-// authenticator tests prove the ceremony math, not that device.
+// encryption seam (named exception): a redirect login cannot unwrap
+// an encrypted tenant's instance key — the key is wrapped by the
+// tenant's unlock secret (the former passcode, same verifier + wrapped
+// blob, unchanged). after IdP login, /unlock takes that secret for
+// encrypted content only; it is not a login door and grants no
+// identity. this extends the old passkey-session precedent (authed
+// but key-locked) instead of moving the key server-side, which would
+// have broken the split-field model (store never holds the key).
 // tokens carry expiresAt (tenant-chosen within bounds, default 90d);
 // expired tokens are refused on rest + mcp and the refusal is audited.
 
@@ -49,6 +53,7 @@ import {
   unwrapInstanceKeyWithPasscode,
   encryptContent,
   decryptContent,
+  generateInstanceKeyRaw,
   sha256Hex,
   randomToken,
   randomId,
@@ -71,16 +76,10 @@ import {
   BUILTIN_THEMES, BASE_TOKENS, PRIMITIVE_TYPES, COMPONENT_SLOTS,
 } from "./theme.js";
 import {
-  PASSKEY_ALGS,
-  PASSKEY_TRANSPORTS,
-  b64urlEncode,
-  normalizeCredential,
-  verifyRegistration,
-  verifyAssertion,
-} from "./passkey.js";
+  oidcConfig, beginLogin, handleCallback, liveSession, endSession,
+  scopeAllowed, tenantGrants, isTenantAdmin, csrfOk,
+} from "./oidc.js";
 
-const SESSION_COOKIE = "dg_session";
-const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const DEFAULT_DOCS_PATH = process.env.SUPPORT_DOCS_PATH ||
   new URL("../../casu/kb/dashboard-grammar-support.md", import.meta.url).pathname;
 const OG_IMAGE_PATH = new URL("../assets/og.png", import.meta.url).pathname;
@@ -110,11 +109,13 @@ revoke tokens from a logged-in session; a token value is shown once and
 stored hash-only. tokens expire (default 90 days, tenant-chosen up to
 365); an expired token is refused everywhere and the refusal is audited.
 
-## passkeys
-enroll a passkey from a logged-in session (builder ui), then use-passkey
-on the login page signs in with it. passcode remains the fallback. a
-passkey session does not unlock encrypted content yet; log in with the
-passcode to decrypt.
+## login
+identity is the IdP (auth.casuconsulto.click): /login redirects there,
+/auth/callback mints the property session. tenant access comes from
+scopes (dashboard:tenant:<id>:read/write, dashboard:builder:use,
+dashboard:tenants:admin). on an encrypted instance, /unlock takes the
+tenant unlock secret after login to unwrap the instance key for
+encrypted content only — it is not a login door.
 
 ## encryption
 on encrypted instances, task title/body/notes are aes-gcm ciphertext in the
@@ -330,34 +331,20 @@ async function readBody(req) {
   try { return JSON.parse(text); } catch { return { text }; }
 }
 
-function cookieValue(req, name) {
-  const header = req.headers.get("cookie") || "";
-  for (const part of header.split(";")) {
-    const [k, ...rest] = part.trim().split("=");
-    if (k === name) return decodeURIComponent(rest.join("="));
-  }
-  return null;
-}
-
 const STATUS_MARK = { open: "○ open", doing: "◐ doing", done: "● done", blocked: "■ blocked" };
 const PRIORITY_MARK = { high: "▲ high", normal: "● normal", low: "▽ low" };
 
 // ---------- app ----------
 
-export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_PATH, grammar = null, rpId = null, origin = null, env = process.env, fetchImpl = fetch } = {}) {
+export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_PATH, grammar = null, origin = null, env = process.env, fetchImpl = fetch, oidc = {} } = {}) {
   const core = await loadGrammar(grammar);
-  const sessions = new Map(); // id -> {instanceId, instanceKeyRaw, expiresAt}
-  const loginFails = new Map(); // username -> {count, until}
-  const challenges = new Map(); // challenge -> {purpose, instanceId, sessionId, expiresAt}
-  const CHALLENGE_TTL_MS = 5 * 60 * 1000;
+  const oidcCfg = oidcConfig(env, { fetchImpl, ...oidc });
+  const sessions = new Map(); // sha256(token) -> property session (src/oidc.js)
+  const unlockFails = new Map(); // principal:tenant -> {count, until}
 
-  // per-host rp: the property host is the rp id. a configured rp id is
-  // honored only as a registrable suffix of the request host. origin
-  // allowlist is our own origin (configured, else the request's).
   // behind caddy the app sees http on loopback; the public scheme/host
-  // arrive as x-forwarded-proto / x-forwarded-host. Secure cookies, og
-  // urls, and passkey origin/rp all derive from the forwarded values
-  // (configured origin/rpId still win when set).
+  // arrive as x-forwarded-proto / x-forwarded-host. og urls derive
+  // from the forwarded values (configured origin still wins).
   function forwarded(req, url) {
     const proto = (req?.headers.get("x-forwarded-proto") || "").split(",")[0].trim()
       || url.protocol.replace(":", "");
@@ -366,47 +353,37 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
     return { proto, host, hostname: host.split(":")[0],
       origin: `${proto}://${host}` };
   }
-  function rpIdFor(url, req = null) {
-    const hostname = req ? forwarded(req, url).hostname : url.hostname;
-    if (rpId && (hostname === rpId || hostname.endsWith("." + rpId))) return rpId;
-    return hostname;
-  }
   function originFor(url, req = null) {
     return origin || (req ? forwarded(req, url).origin : url.origin);
   }
-  function issueChallenge({ purpose, instanceId = null, sessionId = null }) {
-    const now = Date.now();
-    for (const [key, entry] of challenges) if (entry.expiresAt <= now) challenges.delete(key);
-    const challenge = b64urlEncode(randomBytes(32));
-    challenges.set(challenge, { purpose, instanceId, sessionId, expiresAt: now + CHALLENGE_TTL_MS });
-    return challenge;
+
+  // ----- tenant routing from scopes -----
+  // accessible tenants for a session, server-side from its scopes:
+  // admin (dashboard:tenants:admin or *:*) sees every tenant; a
+  // member sees exactly the tenants they hold a read/write grant
+  // for. nothing outside this list is reachable, listed, or named.
+  function accessibleTenants(session) {
+    if (isTenantAdmin(session.scopes)) return store.listInstances();
+    const grants = tenantGrants(session.scopes);
+    return store.listInstances().filter((i) => grants.has(i.id));
   }
-  // single-use: the challenge is consumed whether verification then passes
-  // or fails, so a captured ceremony can never be replayed.
-  function consumeChallenge(challenge, purpose) {
-    const entry = challenges.get(challenge);
-    if (!entry) return null;
-    challenges.delete(challenge);
-    if (entry.purpose !== purpose || entry.expiresAt <= Date.now()) return null;
-    return entry;
+  function tenantAccess(session, instance, action) {
+    if (isTenantAdmin(session.scopes)) return true;
+    return scopeAllowed(session.scopes,
+      `dashboard:tenant:${instance.id}:${action}`);
   }
-  function challengeOf(credential) {
-    try {
-      return JSON.parse(new TextDecoder().decode(credential.clientDataJSON)).challenge || null;
-    } catch { return null; }
-  }
-  function makeSession(instance, instanceKeyRaw) {
-    const sessionId = randomId("sess_");
-    sessions.set(sessionId, {
-      instanceId: instance.id,
-      instanceKeyRaw,
-      expiresAt: Date.now() + SESSION_TTL_MS,
-    });
-    return sessionId;
-  }
-  function sessionCookie(url, sessionId, req = null) {
-    const secure = originFor(url, req).startsWith("https://") ? "; Secure" : "";
-    return `${SESSION_COOKIE}=${encodeURIComponent(sessionId)}; Path=/; HttpOnly; SameSite=Lax${secure}`;
+  // login landing: exactly one accessible tenant -> that tenant;
+  // admin -> own tenant (username match) with the tenant admin
+  // list on the page; several -> picker (active stays null).
+  function landingTenant(session) {
+    const tenants = accessibleTenants(session);
+    if (tenants.length === 1) return tenants[0];
+    if (isTenantAdmin(session.scopes) && session.username) {
+      const own = tenants.find(
+        (i) => i.username.toLowerCase() === session.username.toLowerCase());
+      if (own) return own;
+    }
+    return null;
   }
 
   function readDocs() {
@@ -436,31 +413,64 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
       }
       return { kind: "token", instance: found.instance, token: found.token, tokenClass: found.token.class };
     }
-    const sessionId = cookieValue(req, SESSION_COOKIE);
-    if (sessionId) {
-      const session = sessions.get(sessionId);
-      if (session && session.expiresAt > Date.now()) {
-        const instance = store.getInstance(session.instanceId);
-        if (instance) return { kind: "session", instance, session, sessionId };
+    // property session cookie only; the old dg_session passcode
+    // cookie is never read here (refused by absence).
+    const found = await liveSession(req, oidcCfg, sessions);
+    if (found) {
+      const { session, sessionId } = found;
+      let instance = session.instanceId
+        ? store.getInstance(session.instanceId) : null;
+      // scope revocation lands immediately: an active tenant the
+      // principal no longer holds a grant for is dropped.
+      if (instance && !tenantAccess(session, instance, "read")
+          && !tenantAccess(session, instance, "write")) {
+        session.instanceId = null;
+        session.instanceKeyRaw = null;
+        instance = null;
       }
-      sessions.delete(sessionId);
+      return { kind: "session", instance, session, sessionId };
     }
     return null;
   }
 
-  // session can do everything; a token only its class. naming a different
-  // instance than the actor's bound instance is always refused.
-  function guard(actor, { classes = null, namedInstanceId = null } = {}) {
-    if (!actor) return json({ error: "login required" }, 401);
+  // naming a different instance than the actor's active/bound
+  // instance is always refused. sessions additionally need the
+  // tenant scope for the route's access level; tokens need their
+  // class. denials are audited on the target tenant when there is
+  // one the actor may not touch (never on a tenant they hold).
+  function guard(actor, { classes = null, namedInstanceId = null, access = "read" } = {}) {
+    if (!actor) return json({ error: "login required", login: "/login" }, 401);
     if (actor.expired) return json({ error: "token expired" }, 401);
+    if (!actor.instance) {
+      return json({ error: "no tenant selected", tenants: "/api/tenants" }, 403);
+    }
     if (namedInstanceId && namedInstanceId !== actor.instance.id) {
       return json({ error: "cross-tenant access refused" }, 403);
     }
-    if (actor.kind === "token" && classes && !classes.includes(actor.tokenClass)) {
-      return json({ error: `this route requires a ${classes.join(" or ")} token` }, 403);
+    if (actor.kind === "token") {
+      if (classes && !classes.includes(actor.tokenClass)) {
+        return json({ error: `this route requires a ${classes.join(" or ")} token` }, 403);
+      }
+      if (classes === null) {
+        return json({ error: "session required" }, 403);
+      }
+      return null;
     }
-    if (actor.kind === "token" && classes === null) {
-      return json({ error: "session required" }, 403);
+    const session = actor.session;
+    const deny = (scope) => {
+      audit(actor.instance, "session", "scope.denied", {
+        principalId: session.principalId, scope, access,
+      });
+      store.save();
+      return json({ error: `missing scope ${scope}` }, 403);
+    };
+    if ((access === "builder" || access === "builder-read")
+        && !scopeAllowed(session.scopes, "dashboard:builder:use")) {
+      return deny("dashboard:builder:use");
+    }
+    const action = access === "write" || access === "builder" ? "write" : "read";
+    if (!tenantAccess(session, actor.instance, action)) {
+      return deny(`dashboard:tenant:${actor.instance.id}:${action}`);
     }
     return null;
   }
@@ -476,7 +486,10 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
   let suppressRecord = false;
   function record(actor, action, detail = {}) {
     if (suppressRecord) return;
-    audit(actor.instance, actorName(actor), action, detail);
+    const withPrincipal = actor.kind === "session"
+      ? { principalId: actor.session.principalId, ...detail }
+      : detail;
+    audit(actor.instance, actorName(actor), action, withPrincipal);
     store.save();
   }
 
@@ -1510,12 +1523,10 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
       tasksByStatus: byStatus,
       tokenCount: instance.tokens.filter((t) => !t.revokedAt && !isTokenExpired(t)).length,
       expiredTokenCount: instance.tokens.filter((t) => !t.revokedAt && isTokenExpired(t)).length,
-      passkeyCount: (instance.passkeys || []).length,
       providers: listProviders(instance, env).map((p) => ({
         id: p.id, scope: p.scope, state: p.instance.state,
         health: p.instance.health, cacheWatermark: p.instance.cacheWatermark,
       })),
-      authBridgeEnabled: Boolean(instance.authBridge?.enabled),
       theme: (() => {
         try {
           const { definition, builtin } = resolveTheme(instance.grammarDoc?.shell?.theme);
@@ -1630,81 +1641,74 @@ export async function createApp({ store = new Store(), docsPath = DEFAULT_DOCS_P
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%23111'/%3E%3Ctext x='2' y='12' fill='%237dff9a' font-size='11'%3E%E2%96%B8%3C/text%3E%3C/svg%3E">`;
   }
 
-  function loginPage(error = "", origin = "") {
+  // csrf: token rides a meta tag; a fetch patch adds the header
+  // to same-origin mutations so every client script is covered.
+  function csrfHead(actor) {
+    if (!actor?.session?.csrf) return "";
+    return `<meta name="csrf-token" content="${escapeHtml(actor.session.csrf)}">
+<script>
+(function(){var t=document.querySelector('meta[name="csrf-token"]').content;
+var f=window.fetch;window.fetch=function(u,o){o=o||{};var m=(o.method||"GET").toUpperCase();
+if(m!=="GET"&&m!=="HEAD"){o.headers=Object.assign({},o.headers,{"x-csrf-token":t});}
+return f(u,o);};})();
+</script>`;
+  }
+  function csrfField(actor) {
+    return actor?.session?.csrf
+      ? `<input type="hidden" name="csrf" value="${escapeHtml(actor.session.csrf)}">`
+      : "";
+  }
+
+  // tenant picker: shown when the principal holds several tenant
+  // grants (or admin with no own tenant). lists only tenants the
+  // session's scopes reach — the server filtered, not the ui.
+  function tenantPickerPage(actor, origin = "") {
+    const tenants = accessibleTenants(actor.session);
+    const admin = isTenantAdmin(actor.session.scopes);
+    const rows = tenants.map((t) => `<form method="post" action="/api/tenant/switch">
+${csrfField(actor)}<input type="hidden" name="instanceId" value="${escapeHtml(t.id)}">
+<p><button class="primary" type="submit">${escapeHtml(t.username)}</button>
+<span class="chip">${t.encrypted ? "▣ encrypted" : "□ unencrypted"}</span>
+<span class="chip">${t.publicView ? "◎ public view on" : "◉ public view off"}</span></p></form>`).join("\n");
     return `<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>dashboard grammar — login</title>
-${ogHead(origin, "dashboard grammar", "a dashboard is a document: units, builder, templates, mcp, split-field encryption. synthetic demo.")}
+<title>dashboard — choose tenant</title>
+${ogHead(origin, "dashboard grammar", "a dashboard is a document: units, builder, templates, mcp, split-field encryption.")}
 <style>${css}</style></head>
 <body><main>
-<h1>dashboard</h1>
-${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
-<form method="post" action="/login">
-<label for="username">username</label>
-<input id="username" name="username" autocomplete="username" required>
-<label for="passcode">passcode</label>
-<input id="passcode" name="passcode" type="password" autocomplete="current-password" required>
-<p><button class="primary" type="submit">log in</button></p>
-</form>
-<p><button id="passkey" type="button">use passkey</button></p>
-<p id="passkey-msg" class="muted" role="status"></p>
-<script>
-const b64urlToBuf = (s) => {
-  const b64 = s.replaceAll("-","+").replaceAll("_","/");
-  const bin = atob(b64 + "=".repeat((4 - b64.length % 4) % 4));
-  return Uint8Array.from(bin, (c) => c.charCodeAt(0)).buffer;
-};
-const bufToB64url = (buf) => {
-  const bytes = new Uint8Array(buf);
-  let bin = "";
-  for (const b of bytes) bin += String.fromCharCode(b);
-  return btoa(bin).replaceAll("+","-").replaceAll("/","_").replaceAll("=","");
-};
-document.getElementById("passkey").addEventListener("click", async () => {
-  const msg = document.getElementById("passkey-msg");
-  try {
-    const username = document.getElementById("username").value.trim();
-    const res = await fetch("/api/passkey/options", {
-      method: "POST", headers: {"content-type":"application/json"},
-      body: JSON.stringify({username}),
-    });
-    const options = await res.json();
-    if (!window.PublicKeyCredential) throw new Error("no webauthn");
-    const credential = await navigator.credentials.get({publicKey: {
-      challenge: b64urlToBuf(options.challenge),
-      rpId: options.rp.id,
-      timeout: options.timeout,
-      userVerification: "required",
-      allowCredentials: (options.allowCredentials || []).map((c) => ({
-        type: "public-key", id: b64urlToBuf(c.id), transports: c.transports,
-      })),
-    }});
-    const verify = await fetch("/api/passkey/verify", {
-      method: "POST", headers: {"content-type":"application/json"},
-      body: JSON.stringify({username, credential: {
-        id: credential.id,
-        rawId: bufToB64url(credential.rawId),
-        type: credential.type,
-        response: {
-          clientDataJSON: bufToB64url(credential.response.clientDataJSON),
-          authenticatorData: bufToB64url(credential.response.authenticatorData),
-          signature: bufToB64url(credential.response.signature),
-          userHandle: credential.response.userHandle ? bufToB64url(credential.response.userHandle) : null,
-        },
-      }}),
-    });
-    if (!verify.ok) throw new Error("verify refused");
-    const result = await verify.json();
-    if (result.keyLocked) {
-      msg.textContent = "signed in with passkey — encrypted content stays locked until passcode login. opening dashboard…";
-    }
-    location.href = "/";
-  } catch {
-    msg.textContent = "passkey sign-in did not work here — use your passcode.";
+<h1>${admin ? "tenant admin" : "your dashboards"}</h1>
+<p class="muted">signed in as ${escapeHtml(actor.session.username || actor.session.principalId)}${admin ? " (tenant admin)" : ""}.</p>
+${tenants.length ? rows : `<p class="error" role="alert">no dashboard tenant is granted to this account yet. an invite grant (dashboard:tenant:&lt;id&gt;:read/write) is the remaining step — ask oz.</p>`}
+<form method="post" action="/logout">${csrfField(actor)}<p><button type="submit">log out</button></p></form>
+</main></body></html>`;
   }
-});
-</script>
+
+  // unlock page: post-login, encrypted content only. the secret
+  // unwraps the instance key in server memory for this session;
+  // it is not a login and works only inside an IdP session that
+  // already holds the tenant scope.
+  function unlockPage(actor, origin = "", error = "") {
+    const instance = actor.instance;
+    const needsSetup = !instance.wrappedKeys?.passphrase;
+    return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dashboard — unlock encrypted content</title>
+${ogHead(origin, "dashboard grammar", "a dashboard is a document: units, builder, templates, mcp, split-field encryption.")}
+<style>${css}</style></head>
+<body><main>
+<h1>unlock encrypted content</h1>
+<p>you are signed in as ${escapeHtml(actor.session.username || actor.session.principalId)} on the ${escapeHtml(instance.username)} dashboard. task titles, bodies, and notes are encrypted under a key only your unlock secret can unwrap — the server does not hold it.</p>
+${needsSetup ? `<p>set an unlock secret for this dashboard. you will enter it after login whenever you want encrypted content readable. losing it means losing the encrypted content; there is no reset.</p>` : ""}
+${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
+<form method="post" action="/unlock">
+${csrfField(actor)}
+<label for="secret">${needsSetup ? "new unlock secret" : "unlock secret"}</label>
+<input id="secret" name="secret" type="password" autocomplete="${needsSetup ? "new-password" : "current-password"}" required${needsSetup ? ' minlength="8"' : ""}>
+<p><button class="primary" type="submit">${needsSetup ? "set unlock secret" : "unlock"}</button></p>
+</form>
+<p><a href="/">continue without unlocking</a> — metadata and layout stay visible, encrypted content stays ciphertext.</p>
 </main></body></html>`;
   }
 
@@ -1913,7 +1917,7 @@ ${r.request ? `<h3>continue with Muse</h3><textarea readonly data-request-box>${
   const ICON_CUSTOMIZE = `<svg class="ic sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2.2"/><circle cx="9" cy="17" r="2.2"/></svg>`;
   const ICON_CLOCK = `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>`;
 
-  function hubTopbarHtml({ authed = false, builder = false, publicView = false, username = "" } = {}) {
+  function hubTopbarHtml({ authed = false, builder = false, publicView = false, username = "", csrf = "" } = {}) {
     const parts = [`<a class="btn" href="${builder ? "/builder" : authed ? "/" : ""}" aria-label="refresh">${ICON_REFRESH}refresh</a>`];
     if (authed && !builder)
       parts.push(`<button class="btn" id="themeBtn" type="button">${ICON_THEME}theme</button>`);
@@ -1930,7 +1934,7 @@ ${r.request ? `<h3>continue with Muse</h3><textarea readonly data-request-box>${
     if (authed && publicView && username)
       parts.push(`<a class="btn" href="/view/${escapeHtml(username)}">◎ public view</a>`);
     if (authed)
-      parts.push(`<form method="post" action="/logout" style="display:contents"><button class="btn" type="submit">log out</button></form>`);
+      parts.push(`<form method="post" action="/logout" style="display:contents">${csrf ? `<input type="hidden" name="csrf" value="${escapeHtml(csrf)}">` : ""}<button class="btn" type="submit">log out</button></form>`);
     return `<div class="topbar">${parts.join("")}</div>`;
   }
 
@@ -1970,7 +1974,7 @@ ${sections.map(([key,label]) => `<label><input type="checkbox" data-section-pref
 <p><button type="button" id="customizeCancel">cancel</button>
 <button type="button" id="customizeReset">reset layout</button>
 <button type="button" id="customizeApply" class="primary">apply</button></p>
-<p><a href="/builder">open builder</a> · <a href="/builder#account">account / passkey</a></p>
+<p><a href="/builder">open builder</a> · <a href="/builder#account">account</a></p>
 </div></div></div>`;
   }
   function customizeScript() {
@@ -2337,7 +2341,7 @@ ${sections.map(([key,label]) => `<label><input type="checkbox" data-section-pref
     const hub = definition.structure === "hub";
     const selector = hub && definition.chrome?.selector;
     const header = hub
-      ? hubTopbarHtml({ authed: true, publicView: instance.publicView, username: instance.username }) +
+      ? hubTopbarHtml({ authed: true, publicView: instance.publicView, username: instance.username, csrf: actor.session?.csrf }) +
         hubIntroHtml(instance, definition, { pet: true })
       : `<h1>${escapeHtml(instance.username)} dashboard</h1>
 <p>
@@ -2350,16 +2354,27 @@ ${instance.publicView ? `<a class="chip" href="/view/${escapeHtml(instance.usern
       ? `<footer><span class="chip">${instance.encrypted ? "▣ encrypted" : "□ unencrypted"}</span>` +
         `<span class="chip">${instance.publicView ? "◎ public view on" : "◉ public view off"}</span>` +
         `<span>a snapshot of your day · rendered from the grammar doc</span></footer>`
-      : `<form method="post" action="/logout"><p><button type="submit">log out</button></p></form>`;
+      : `<form method="post" action="/logout">${csrfField(actor)}<p><button type="submit">log out</button></p></form>`;
+    const locked = instance.encrypted && !actor.session?.instanceKeyRaw;
+    const adminTenants = actor.session && isTenantAdmin(actor.session.scopes)
+      ? accessibleTenants(actor.session) : [];
+    const banners = [
+      locked ? `<p class="chip">▣ encrypted content locked — <a href="/unlock">unlock</a></p>` : "",
+      adminTenants.length > 1 ? `<nav aria-label="tenant admin"><span class="chip">tenant admin</span> ${adminTenants.map((t) => t.id === instance.id
+        ? `<span class="chip">▸ ${escapeHtml(t.username)}</span>`
+        : `<form method="post" action="/api/tenant/switch" style="display:inline">${csrfField(actor)}<input type="hidden" name="instanceId" value="${escapeHtml(t.id)}"><button type="submit">${escapeHtml(t.username)}</button></form>`).join(" ")}</nav>` : "",
+    ].join("\n");
     return `<!doctype html>
 <html lang="en"${hub ? ' data-theme="hub" data-palette="" data-font="gohu"' : ""}><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+${csrfHead(actor)}
 <title>${escapeHtml(instance.grammarDoc?.title || instance.username + " dashboard")}</title>
 ${ogHead(origin, "dashboard grammar", "a dashboard is a document: units, builder, templates, mcp, split-field encryption.")}
 ${themeHeadHtml(definition, { selector })}
 ${pageStyleHtml(definition)}</head>
 <body ${bodyAttrs(definition)}><main>
 ${header}
+${banners}
 <section id="dashboard">${rendered}</section>
 ${footer}
 ${selector ? selectorSheetHtml() : ""}
@@ -2810,7 +2825,7 @@ casu catalogue selector on the dashboard (catalogue picks override token colours
     const { definition } = themeOf(instance);
     const hub = definition.structure === "hub";
     const header = hub
-      ? hubTopbarHtml({ authed: true, builder: true }) +
+      ? hubTopbarHtml({ authed: true, builder: true, csrf: actor.session?.csrf }) +
         hubIntroHtml(instance, definition, { title: `${instance.username} builder` })
       : `<h1>${escapeHtml(instance.username)} builder</h1>
 <p>
@@ -2821,6 +2836,7 @@ casu catalogue selector on the dashboard (catalogue picks override token colours
     return `<!doctype html>
 <html lang="en"${hub ? ' data-theme="hub" data-palette="" data-font="gohu"' : ""}><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+${csrfHead(actor)}
 <title>${escapeHtml(instance.username)} builder</title>
 ${ogHead(origin, "dashboard grammar", "a dashboard is a document: units, builder, templates, mcp, split-field encryption.")}
 ${themeHeadHtml(definition)}
@@ -2828,20 +2844,16 @@ ${pageStyleHtml(definition)}</head>
 <body ${bodyAttrs(definition)}><main>
 ${header}
 <nav class="builder-nav" aria-label="builder sections">
-<a class="btn" href="#account">account / passkey</a><a class="btn" href="#units-heading">units</a>
+<a class="btn" href="#account">account</a><a class="btn" href="#units-heading">units</a>
 <a class="btn" href="#theme-editor">theme</a><a class="btn" href="#providers-heading">providers</a>
 <a class="btn" href="#tokens-heading">tokens</a><a class="btn" href="#audit-heading">audit</a></nav>
-<section id="account" class="account-card"><h2>account / passkey</h2>
-<p class="muted">enroll a passkey on this device, then use-passkey on the login page signs in with it. passcode stays as fallback${instance.encrypted ? "; a passkey session does not unlock encrypted content yet" : ""}.</p>
-<p id="passkey-state" class="muted" role="status"></p>
-<p><button id="enroll-passkey" type="button" class="primary">enroll passkey on this device</button></p>
-<div id="passkey-list"></div>
-<form id="change-passcode-form">
-<label for="new-passcode">new passcode (sets the local verifier)</label>
-<input id="new-passcode" name="passcode" type="password" autocomplete="new-password" required minlength="8">
-<p><button type="submit">change passcode</button></p></form>
-<label><input id="auth-bridge" type="checkbox" style="width:auto;min-height:auto" ${instance.authBridge?.enabled ? "checked" : ""}>
-auth bridge on (existing dashboard passcode also logs in here)</label></section>
+<section id="account" class="account-card"><h2>account</h2>
+<p class="muted">signed in via the IdP as ${escapeHtml(actor.session?.username || actor.session?.principalId || "")} — login, password, and passkey live at auth.casuconsulto.click, not here.${instance.encrypted ? (actor.session?.instanceKeyRaw ? " encrypted content is unlocked for this session." : ' encrypted content is locked for this session — <a href="/unlock">unlock</a>.') : ""}</p>
+${instance.encrypted ? `<form id="change-unlock-form">
+<label for="new-unlock-secret">new unlock secret (re-wraps the instance key; the old secret stops working)</label>
+<input id="new-unlock-secret" name="secret" type="password" autocomplete="new-password" required minlength="8">
+<p><button type="submit">change unlock secret</button></p></form>` : ""}
+</section>
 <details class="builder-preview"><summary>dashboard preview (distinct from builder controls)</summary>
 <div id="theme-preview"><section id="dashboard">${rendered}</section></div></details>
 <style id="theme-preview-style"></style>
@@ -2917,7 +2929,7 @@ public view on (anyone with the link sees metadata + counts, never decrypted con
 <h2 id="audit-heading">audit</h2>
 <div id="audit-list"></div>
 
-<form method="post" action="/logout"><p><button type="submit">log out</button></p></form>
+<form method="post" action="/logout">${csrfField(actor)}<p><button type="submit">log out</button></p></form>
 <p id="msg" role="status" class="muted"></p>
 <script>
 const msg = (t) => { document.getElementById("msg").textContent = t; };
@@ -3112,69 +3124,6 @@ document.getElementById("public-view").addEventListener("change", async (event) 
   msg(event.target.checked ? "public view on" : "public view off"); refreshAudit();
 });
 
-async function refreshPasskeys() {
-  const {passkeys} = await api("/api/passkeys");
-  const list = document.getElementById("passkey-list");
-  list.replaceChildren(...(passkeys.length ? passkeys.map((c) => {
-    const card = el("div", null, "card");
-    card.append(el("span", "⚿ passkey", "chip"),
-      el("span", c.alg === -7 ? "es256" : c.alg === -257 ? "rs256" : "alg " + c.alg, "chip"),
-      el("span", (c.transports || []).join(" + "), "chip"),
-      el("span", c.label || c.id.slice(0, 12) + "…"));
-    if (c.lastUsedAt) card.append(el("span", "last used " + c.lastUsedAt.slice(0, 10), "chip"));
-    const revoke = el("button", "revoke");
-    revoke.addEventListener("click", async () => {
-      await api("/api/passkeys/" + encodeURIComponent(c.id), {method:"DELETE"});
-      refreshPasskeys(); refreshAudit();
-    });
-    card.append(revoke);
-    return card;
-  }) : [el("p", "no passkeys enrolled yet.", "muted")]));
-  document.getElementById("passkey-state").textContent =
-    passkeys.length ? passkeys.length + " passkey(s) enrolled on this account." : "no passkeys enrolled yet.";
-}
-const b64urlToBuf = (s) => {
-  const b64 = s.replaceAll("-","+").replaceAll("_","/");
-  const bin = atob(b64 + "=".repeat((4 - b64.length % 4) % 4));
-  return Uint8Array.from(bin, (c) => c.charCodeAt(0)).buffer;
-};
-const bufToB64url = (buf) => {
-  const bytes = new Uint8Array(buf);
-  let bin = "";
-  for (const b of bytes) bin += String.fromCharCode(b);
-  return btoa(bin).replaceAll("+","-").replaceAll("/","_").replaceAll("=","");
-};
-document.getElementById("enroll-passkey").addEventListener("click", async () => {
-  try {
-    const options = await api("/api/passkey/enroll/options", {method:"POST", body:"{}"});
-    const credential = await navigator.credentials.create({publicKey: {
-      challenge: b64urlToBuf(options.challenge),
-      rp: options.rp,
-      user: {...options.user, id: b64urlToBuf(options.user.id)},
-      pubKeyCredParams: options.pubKeyCredParams,
-      timeout: options.timeout,
-      attestation: options.attestation,
-      authenticatorSelection: options.authenticatorSelection,
-      excludeCredentials: (options.excludeCredentials || []).map((c) => ({
-        type: "public-key", id: b64urlToBuf(c.id), transports: c.transports,
-      })),
-    }});
-    await api("/api/passkey/enroll", {method:"POST", body: JSON.stringify({credential: {
-      id: credential.id,
-      rawId: bufToB64url(credential.rawId),
-      type: credential.type,
-      response: {
-        clientDataJSON: bufToB64url(credential.response.clientDataJSON),
-        attestationObject: bufToB64url(credential.response.attestationObject),
-        transports: credential.response.getTransports ? credential.response.getTransports() : ["internal", "hybrid"],
-      },
-    }})});
-    msg("passkey enrolled"); refreshPasskeys(); refreshAudit();
-  } catch (err) {
-    msg("passkey enrollment did not work here: " + String(err.message || err));
-  }
-});
-
 async function refreshOverlay() {
   const {overlay} = await api("/api/overlay");
   const list = document.getElementById("overlay-list");
@@ -3233,22 +3182,15 @@ async function refreshProviders() {
     return card;
   }));
 }
-document.getElementById("change-passcode-form").addEventListener("submit", async (event) => {
+document.getElementById("change-unlock-form")?.addEventListener("submit", async (event) => {
   event.preventDefault();
-  const passcode = document.getElementById("new-passcode").value;
+  const secret = document.getElementById("new-unlock-secret").value;
   try {
-    await api("/api/change-passcode", {method: "POST", body: JSON.stringify({passcode})});
-    event.target.reset(); msg("passcode changed — local verifier set"); refreshAudit();
+    await api("/api/change-unlock-secret", {method: "POST", body: JSON.stringify({secret})});
+    event.target.reset(); msg("unlock secret changed — instance key re-wrapped"); refreshAudit();
   } catch (err) { msg(String(err.message || err)); }
 });
-document.getElementById("auth-bridge").addEventListener("change", async (event) => {
-  try {
-    await api("/api/auth-bridge", {method: "POST",
-      body: JSON.stringify({enabled: event.target.checked})});
-    msg(event.target.checked ? "auth bridge on" : "auth bridge off"); refreshAudit();
-  } catch (err) { msg(String(err.message || err)); }
-});
-refreshTasks(); refreshBuilder(); refreshTokens(); refreshPasskeys(); refreshAudit(); refreshOverlay(); refreshProviders();
+refreshTasks(); refreshBuilder(); refreshTokens(); refreshAudit(); refreshOverlay(); refreshProviders();
 ${dashboardClientScript()}
 ${themeEditorScript()}
 </script>
@@ -3329,272 +3271,191 @@ ${hub ? selectorScript({ readonly: true }) : ""}
         return new Response(readFileSync(THEME_CATALOGUE_PATH, "utf8"),
           { headers: { "content-type": "text/css; charset=utf-8", "cache-control": "public, max-age=300" } });
       }
-      if (path === "/login" && method === "GET") return html(loginPage("", originFor(url, req)));
-
+      // ----- unified auth (IdP redirect; no local login door) -----
+      if (path === "/login" && method === "GET") {
+        const actor = await resolveActor(req);
+        if (actor?.kind === "session") {
+          return new Response(null, { status: 303, headers: { location: "/" } });
+        }
+        return beginLogin(oidcCfg, {
+          returnTo: url.searchParams.get("returnTo") || "/",
+        });
+      }
       if (path === "/login" && method === "POST") {
+        return json({ error: "passcode login removed; identity is the IdP", login: "/login" }, 410);
+      }
+      if (path === "/auth/callback" && method === "GET") {
+        return handleCallback(req, oidcCfg, sessions, {
+          onSession: (session) => {
+            const landing = landingTenant(session);
+            if (landing) {
+              session.instanceId = landing.id;
+              audit(landing, "session", "login.success", {
+                principalId: session.principalId,
+                username: session.username,
+                scopes: session.scopes,
+              });
+              store.save();
+            }
+          },
+        });
+      }
+      if (path === "/logout" && method === "POST") {
+        const actor = await resolveActor(req);
+        if (actor?.kind === "session") {
+          const body = await readBody(req);
+          if (!csrfOk(req, actor.session, body)) {
+            return json({ error: "csrf token required" }, 403);
+          }
+          if (actor.instance) record(actor, "logout", {});
+        }
+        return endSession(req, sessions);
+      }
+      // removed doors stay removed, loudly: per-host passkey
+      // ceremony and the auth bridge are retired by the cutover.
+      if (path.startsWith("/api/passkey") || path === "/api/passkeys"
+          || /^\/api\/passkeys\//.test(path)
+          || path === "/api/change-passcode" || path === "/api/auth-bridge") {
+        return json({ error: "removed by unified auth cutover; login is the IdP, encrypted content unlocks at /unlock" }, 410);
+      }
+
+      // ----- tenant routing -----
+      if (path === "/api/tenants" && method === "GET") {
+        const actor = await resolveActor(req);
+        if (!actor || actor.kind !== "session") {
+          return json({ error: "login required", login: "/login" }, 401);
+        }
+        return json({
+          principalId: actor.session.principalId,
+          username: actor.session.username,
+          admin: isTenantAdmin(actor.session.scopes),
+          activeInstanceId: actor.session.instanceId,
+          tenants: accessibleTenants(actor.session).map((t) => ({
+            id: t.id, username: t.username, encrypted: t.encrypted,
+            publicView: t.publicView,
+            access: ["read", "write"].filter(
+              (a) => tenantAccess(actor.session, t, a)),
+          })),
+        });
+      }
+      if (path === "/api/tenant/switch" && method === "POST") {
+        const actor = await resolveActor(req);
+        if (!actor || actor.kind !== "session") {
+          return json({ error: "login required", login: "/login" }, 401);
+        }
         const body = await readBody(req);
-        const username = String(body.username || "").trim();
-        const passcode = String(body.passcode || "");
-        const fail = loginFails.get(username.toLowerCase());
+        if (!csrfOk(req, actor.session, body)) {
+          return json({ error: "csrf token required" }, 403);
+        }
+        const target = store.getInstance(String(body.instanceId || ""));
+        // isolation: a tenant outside the principal's scopes is
+        // indistinguishable from a tenant that does not exist.
+        if (!target || !accessibleTenants(actor.session)
+            .some((t) => t.id === target.id)) {
+          return json({ error: "no such tenant" }, 404);
+        }
+        actor.session.instanceId = target.id;
+        actor.session.instanceKeyRaw = null; // unlock is per-tenant
+        audit(target, "session", "tenant.switch", {
+          principalId: actor.session.principalId });
+        store.save();
+        if ((req.headers.get("content-type") || "").includes("application/json")) {
+          return json({ ok: true, instanceId: target.id, username: target.username });
+        }
+        return new Response(null, { status: 303, headers: { location: "/" } });
+      }
+
+      // ----- content unlock (encrypted tenants only) -----
+      if (path === "/unlock" && method === "GET") {
+        const actor = await resolveActor(req);
+        if (!actor || actor.kind !== "session") {
+          return beginLogin(oidcCfg, { returnTo: "/unlock" });
+        }
+        if (!actor.instance) {
+          return html(tenantPickerPage(actor, originFor(url, req)));
+        }
+        if (!actor.instance.encrypted || actor.session.instanceKeyRaw) {
+          return new Response(null, { status: 303, headers: { location: "/" } });
+        }
+        return html(unlockPage(actor, originFor(url, req)));
+      }
+      if (path === "/unlock" && method === "POST") {
+        const actor = await resolveActor(req);
+        if (!actor || actor.kind !== "session" || !actor.instance) {
+          return json({ error: "login required", login: "/login" }, 401);
+        }
+        const denied = guard(actor, { access: "read" });
+        if (denied) return denied;
+        const body = await readBody(req);
+        if (!csrfOk(req, actor.session, body)) {
+          return json({ error: "csrf token required" }, 403);
+        }
+        const instance = actor.instance;
+        const secret = String(body.secret || "");
+        const failKey = `${actor.session.principalId}:${instance.id}`;
+        const fail = unlockFails.get(failKey);
         if (fail && fail.until > Date.now()) {
-          return json({ error: "too many failed logins, wait a bit" }, 429);
+          return json({ error: "too many failed unlocks, wait a bit" }, 429);
         }
-        const instance = store.getByUsername(username);
-        let ok = instance && await verifyPasscode(passcode, instance.passcodeVerifier);
-        let viaBridge = false;
-        // auth bridge (no-lockout): when the local verifier fails and the
-        // instance has a bridge configured, verify server-side against the
-        // existing dashboard api. same rate limit as local login (the
-        // failure counter below covers bridge failures too). unencrypted
-        // instances only — a bridge cannot unwrap an instance key.
-        if (!ok && instance && !instance.encrypted && instance.authBridge?.enabled
-            && instance.authBridge.url) {
-          try {
-            const bridgeRes = await fetchImpl(instance.authBridge.url, {
-              method: "POST",
-              headers: { "content-type": "application/json",
-                ...(instance.authBridge.hostHeader
-                  ? { host: instance.authBridge.hostHeader } : {}) },
-              body: JSON.stringify({ passcode }),
-              signal: AbortSignal.timeout(5000),
-            });
-            ok = bridgeRes.ok;
-            viaBridge = ok;
-          } catch { ok = false; }
-        }
-        if (!ok) {
+        const refuse = (message, status = 401) => {
           const entry = fail || { count: 0, until: 0 };
           entry.count += 1;
-          if (entry.count >= 10) { entry.until = Date.now() + 5 * 60 * 1000; entry.count = 0; }
-          loginFails.set(username.toLowerCase(), entry);
-          if (instance) { audit(instance, "session", "login.failed", {}); store.save(); }
-          if ((req.headers.get("content-type") || "").includes("application/json")) {
-            return json({ error: "wrong username or passcode" }, 401);
+          if (entry.count >= 10) {
+            entry.until = Date.now() + 5 * 60 * 1000; entry.count = 0;
           }
-          return html(loginPage("wrong username or passcode", originFor(url, req)), 401);
-        }
-        loginFails.delete(username.toLowerCase());
-        let instanceKeyRaw = null;
-        if (instance.encrypted && instance.wrappedKeys?.passphrase) {
-          instanceKeyRaw = await unwrapInstanceKeyWithPasscode(instance.wrappedKeys.passphrase, passcode);
-        }
-        const sessionId = makeSession(instance, instanceKeyRaw);
-        audit(instance, "session", viaBridge ? "login.bridge.success" : "login.success", {});
-        store.save();
-        const cookie = sessionCookie(url, sessionId, req);
-        if ((req.headers.get("content-type") || "").includes("application/json")) {
-          return json({ ok: true, instanceId: instance.id, username: instance.username }, 200, { "set-cookie": cookie });
-        }
-        return new Response(null, { status: 303, headers: { location: "/", "set-cookie": cookie } });
-      }
-
-      if (path === "/logout" && method === "POST") {
-        const sessionId = cookieValue(req, SESSION_COOKIE);
-        if (sessionId) sessions.delete(sessionId);
-        return new Response(null, {
-          status: 303,
-          headers: { location: "/login", "set-cookie": `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0` },
-        });
-      }
-
-      // ----- passkeys -----
-      // login options (unauthenticated): username optional. naming a tenant
-      // binds the challenge to that tenant and lists its credentials;
-      // omitting it is the discoverable-credential (resident key) flow.
-      // unknown usernames get the same shape with no credentials listed.
-      if (path === "/api/passkey/options" && method === "POST") {
-        const body = await readBody(req);
-        const username = String(body.username || "").trim();
-        const instance = username ? store.getByUsername(username) : null;
-        const challenge = issueChallenge({ purpose: "login", instanceId: instance?.id || null });
-        return json({
-          challenge,
-          rp: { name: "dashboard", id: rpIdFor(url, req) },
-          user: {
-            id: b64urlEncode(new TextEncoder().encode(instance?.id || username || "tenant")),
-            name: username,
-            displayName: username,
-          },
-          pubKeyCredParams: PASSKEY_ALGS,
-          timeout: 60000,
-          attestation: "none",
-          authenticatorSelection: {
-            residentKey: "required",
-            requireResidentKey: true,
-            userVerification: "required",
-          },
-          userVerification: "required",
-          allowCredentials: (instance?.passkeys || []).map((c) => ({
-            type: "public-key",
-            id: c.id,
-            transports: c.transports?.length ? c.transports : PASSKEY_TRANSPORTS,
-          })),
-        });
-      }
-
-      // enrollment options: session-only, challenge bound to this session
-      // and tenant. passcode login is the bootstrap that gets you here.
-      if (path === "/api/passkey/enroll/options" && method === "POST") {
-        const actor = await resolveActor(req);
-        const denied = guard(actor, {});
-        if (denied) return denied;
-        const instance = actor.instance;
-        const challenge = issueChallenge({
-          purpose: "enroll", instanceId: instance.id, sessionId: actor.sessionId,
-        });
-        return json({
-          challenge,
-          rp: { name: "dashboard", id: rpIdFor(url, req) },
-          user: {
-            id: b64urlEncode(new TextEncoder().encode(instance.id)),
-            name: instance.username,
-            displayName: instance.username,
-          },
-          pubKeyCredParams: PASSKEY_ALGS,
-          timeout: 60000,
-          attestation: "none",
-          authenticatorSelection: {
-            residentKey: "required",
-            requireResidentKey: true,
-            userVerification: "required",
-          },
-          excludeCredentials: (instance.passkeys || []).map((c) => ({
-            type: "public-key",
-            id: c.id,
-            transports: c.transports?.length ? c.transports : PASSKEY_TRANSPORTS,
-          })),
-        });
-      }
-
-      if (path === "/api/passkey/enroll" && method === "POST") {
-        const actor = await resolveActor(req);
-        const denied = guard(actor, {});
-        if (denied) return denied;
-        const instance = actor.instance;
-        const body = await readBody(req);
-        const credential = normalizeCredential(body);
-        const entry = credential.clientDataJSON
-          ? consumeChallenge(challengeOf(credential), "enroll")
-          : null;
-        const refuse = (message, status = 400) => {
-          audit(instance, "session", "passkey.enroll.failed", { reason: message });
+          unlockFails.set(failKey, entry);
+          audit(instance, "session", "unlock.failed", {
+            principalId: actor.session.principalId });
           store.save();
-          return json({ error: message }, status);
-        };
-        if (!entry) return refuse("challenge missing, expired, or already used", 401);
-        if (entry.instanceId !== instance.id || entry.sessionId !== actor.sessionId) {
-          return refuse("challenge was not issued for this session", 403);
-        }
-        let record;
-        try {
-          record = await verifyRegistration(credential, {
-            expectedChallenge: challengeOf(credential),
-            expectedOrigin: originFor(url, req),
-            rpId: rpIdFor(url, req),
-          });
-        } catch (err) {
-          return refuse(String(err?.message || err), 401);
-        }
-        const existing = store.findCredentialById(record.id);
-        if (existing) {
-          return refuse(
-            existing.instance.id === instance.id
-              ? "this passkey is already enrolled"
-              : "this passkey belongs to another tenant",
-            409,
-          );
-        }
-        record.label = String(body.label || body.credential?.label || "");
-        instance.passkeys = instance.passkeys || [];
-        instance.passkeys.push(record);
-        audit(instance, "session", "passkey.enroll", {
-          credentialId: record.id, alg: record.alg, transports: record.transports,
-        });
-        store.save();
-        return json({
-          ok: true,
-          passkey: { id: record.id, alg: record.alg, transports: record.transports, createdAt: record.createdAt },
-        }, 201);
-      }
-
-      if (path === "/api/passkey/verify" && method === "POST") {
-        const body = await readBody(req);
-        const credential = normalizeCredential(body);
-        const entry = credential.clientDataJSON
-          ? consumeChallenge(challengeOf(credential), "login")
-          : null;
-        const found = credential.credentialId ? store.findCredentialById(credential.credentialId) : null;
-        const refuse = (message, status = 401) => {
-          if (found) {
-            audit(found.instance, "session", "login.passkey.failed", { reason: message });
-            store.save();
+          if ((req.headers.get("content-type") || "").includes("application/json")) {
+            return json({ error: message }, status);
           }
-          return json({ error: message }, status);
+          return html(unlockPage(actor, originFor(url, req), message), status);
         };
-        if (!entry) return refuse("challenge missing, expired, or already used");
-        if (!found) return refuse("unknown passkey credential");
-        const { instance, credential: stored } = found;
-        // cross-tenant: a credential only ever logs in its own tenant —
-        // not the tenant named in the request, not the tenant the
-        // challenge was issued for, if either differs.
-        const named = String(body.username || "").trim();
-        if (named && instance.username.toLowerCase() !== named.toLowerCase()) {
-          return refuse("passkey belongs to another tenant", 403);
+        if (!instance.encrypted) {
+          return json({ error: "instance is not encrypted" }, 400);
         }
-        if (entry.instanceId && entry.instanceId !== instance.id) {
-          return refuse("challenge was issued for another tenant", 403);
+        if (!instance.wrappedKeys?.passphrase) {
+          // first login on a fresh encrypted tenant (Joe shape):
+          // set the unlock secret, generate + wrap the instance
+          // key. refused if ciphertext already exists — a new key
+          // would orphan it.
+          if ((instance.tasks || []).some((t) => t.contentCipher)) {
+            return refuse("encrypted content exists but no unlock secret is set; operator recovery required", 409);
+          }
+          if (secret.length < 8) {
+            return refuse("unlock secret must be at least 8 characters", 400);
+          }
+          const keyRaw = generateInstanceKeyRaw();
+          instance.wrappedKeys = instance.wrappedKeys || {};
+          instance.wrappedKeys.passphrase =
+            await wrapInstanceKeyForPasscode(keyRaw, secret);
+          instance.passcodeVerifier = await makePasscodeVerifier(secret);
+          actor.session.instanceKeyRaw = keyRaw;
+          audit(instance, "session", "unlock.secret.set", {
+            principalId: actor.session.principalId });
+          store.save();
+        } else {
+          // existing tenant: the former passcode, same verifier +
+          // wrapped blob, unwraps exactly as before the cutover.
+          const ok = instance.passcodeVerifier
+            && await verifyPasscode(secret, instance.passcodeVerifier);
+          if (!ok) return refuse("wrong unlock secret");
+          try {
+            actor.session.instanceKeyRaw = await unwrapInstanceKeyWithPasscode(
+              instance.wrappedKeys.passphrase, secret);
+          } catch {
+            return refuse("unlock secret verified but key unwrap failed", 500);
+          }
+          audit(instance, "session", "unlock.success", {
+            principalId: actor.session.principalId });
+          store.save();
         }
-        if (credential.userHandle) {
-          const handle = new TextDecoder().decode(credential.userHandle);
-          if (handle !== instance.id) return refuse("user handle does not match tenant", 403);
+        unlockFails.delete(failKey);
+        if ((req.headers.get("content-type") || "").includes("application/json")) {
+          return json({ ok: true, instanceId: instance.id, unlocked: true });
         }
-        let verified;
-        try {
-          verified = await verifyAssertion(stored, credential, {
-            expectedChallenge: challengeOf(credential),
-            expectedOrigin: originFor(url, req),
-            rpId: rpIdFor(url, req),
-          });
-        } catch (err) {
-          return refuse(String(err?.message || err));
-        }
-        stored.signCount = Math.max(stored.signCount || 0, verified.signCount);
-        stored.lastUsedAt = new Date().toISOString();
-        // no prf yet: the session authenticates but holds no instance key,
-        // so encrypted content stays ciphertext until passcode login.
-        const sessionId = makeSession(instance, null);
-        audit(instance, "session", "login.passkey.success", { credentialId: stored.id });
-        store.save();
-        return json({
-          ok: true,
-          instanceId: instance.id,
-          username: instance.username,
-          keyLocked: Boolean(instance.encrypted),
-        }, 200, { "set-cookie": sessionCookie(url, sessionId, req) });
-      }
-
-      if (path === "/api/passkeys" && method === "GET") {
-        const actor = await resolveActor(req);
-        const denied = guard(actor, {});
-        if (denied) return denied;
-        return json({
-          passkeys: (actor.instance.passkeys || []).map(
-            ({ id, alg, transports, label, createdAt, lastUsedAt }) =>
-              ({ id, alg, transports, label, createdAt, lastUsedAt }),
-          ),
-        });
-      }
-      const passkeyMatch = path.match(/^\/api\/passkeys\/([^/]+)$/);
-      if (passkeyMatch && method === "DELETE") {
-        const actor = await resolveActor(req);
-        const denied = guard(actor, {});
-        if (denied) return denied;
-        const id = decodeURIComponent(passkeyMatch[1]);
-        const before = (actor.instance.passkeys || []).length;
-        actor.instance.passkeys = (actor.instance.passkeys || []).filter((c) => c.id !== id);
-        if (actor.instance.passkeys.length === before) return json({ error: "no such passkey" }, 404);
-        record(actor, "passkey.revoke", { credentialId: id });
-        return json({ ok: true });
+        return new Response(null, { status: 303, headers: { location: "/" } });
       }
 
       if (path.startsWith("/view/") && method === "GET") {
@@ -3611,24 +3472,49 @@ ${hub ? selectorScript({ readonly: true }) : ""}
 
       if (path === "/" && method === "GET") {
         const actor = await resolveActor(req);
-        if (!actor || actor.kind !== "session") return html(loginPage("", originFor(url, req)));
+        if (!actor || actor.kind !== "session") {
+          return beginLogin(oidcCfg, { returnTo: "/" });
+        }
+        if (!actor.instance) {
+          return html(tenantPickerPage(actor, originFor(url, req)));
+        }
+        const denied = guard(actor, { access: "read" });
+        if (denied) return denied;
         return html(await dashboardPage(actor, originFor(url, req)));
       }
 
       if (path === "/builder" && method === "GET") {
         const actor = await resolveActor(req);
-        if (!actor || actor.kind !== "session") return html(loginPage("", originFor(url, req)), 401);
+        if (!actor || actor.kind !== "session") {
+          return beginLogin(oidcCfg, { returnTo: "/builder" });
+        }
+        if (!actor.instance) {
+          return html(tenantPickerPage(actor, originFor(url, req)));
+        }
+        const denied = guard(actor, { access: "builder-read" });
+        if (denied) return denied;
         return html(await builderPage(actor, originFor(url, req)));
       }
 
       // everything below needs an actor
       const actor = await resolveActor(req);
+      // csrf: cookie-session mutations need the token (header;
+      // form routes above check the body field). bearer token
+      // actors are not cookie-ambient and are exempt.
+      if (actor?.kind === "session"
+          && ["POST", "PUT", "PATCH", "DELETE"].includes(method)
+          && !csrfOk(req, actor.session, null)) {
+        return json({ error: "csrf token required" }, 403);
+      }
       const namedInstanceId = url.searchParams.get("instanceId") || url.searchParams.get("instance");
 
       if (path === "/mcp" && method === "POST") {
-        const denied = guard(actor, { classes: ["task", "wiring"], namedInstanceId });
-        if (denied) return denied;
         const body = await readBody(req);
+        const mutating = body?.method === "tools/call"
+          && isMutatingTool(body.params?.name);
+        const denied = guard(actor, { classes: ["task", "wiring"], namedInstanceId,
+          access: mutating ? "write" : "read" });
+        if (denied) return denied;
         // every tools/call appends one mcp.call audit entry: token id/class,
         // tool, args summary (ids/paths, never content/secrets), dry-run
         // marked, revision before/after, result code. success, refusal,
@@ -3686,39 +3572,48 @@ ${hub ? selectorScript({ readonly: true }) : ""}
           encrypted: actor.instance.encrypted,
           publicView: actor.instance.publicView,
           actor: actorName(actor),
+          ...(actor.kind === "session" ? {
+            principalId: actor.session.principalId,
+            principalUsername: actor.session.username,
+            scopes: actor.session.scopes,
+            admin: isTenantAdmin(actor.session.scopes),
+            csrfToken: actor.session.csrf,
+            keyLocked: Boolean(actor.instance.encrypted
+              && !actor.session.instanceKeyRaw),
+          } : {}),
         });
       }
 
       if (path === "/api/dashboard" && method === "GET") {
-        const denied = guard(actor, { classes: ["wiring"], namedInstanceId });
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId, access: "read" });
         if (denied) return denied;
         return json({ doc: actor.instance.grammarDoc, tasks: await listTasks(actor) });
       }
 
       if (path === "/api/catalogue" && method === "GET") {
-        const denied = guard(actor, { classes: ["wiring"], namedInstanceId });
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId, access: "builder-read" });
         if (denied) return denied;
         return json({ components: catalogueOf(core, actor.instance).components, overlay: actor.instance.overlay || [], corePresent: core.present });
       }
       if (path === "/api/templates" && method === "GET") {
-        const denied = guard(actor, { classes: ["wiring"], namedInstanceId });
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId, access: "builder-read" });
         if (denied) return denied;
         return json(await wiringOps(actor).list_templates());
       }
       if (path === "/api/units" && method === "GET") {
-        const denied = guard(actor, { classes: ["wiring"], namedInstanceId });
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId, access: "builder-read" });
         if (denied) return denied;
         return json(await wiringOps(actor).list_units());
       }
       if (path === "/api/units" && method === "POST") {
         const body = await readBody(req);
-        const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId });
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId, access: "builder" });
         if (denied) return denied;
         return json(await wiringOps(actor).add_unit(body), 201);
       }
       if (path === "/api/units/reorder" && method === "POST") {
         const body = await readBody(req);
-        const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId });
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId, access: "builder" });
         if (denied) return denied;
         return json(await wiringOps(actor).reorder_unit(body));
       }
@@ -3727,90 +3622,90 @@ ${hub ? selectorScript({ readonly: true }) : ""}
         const unitId = decodeURIComponent(unitMatch[1]);
         const sub = unitMatch[2];
         if (method === "DELETE" && !sub) {
-          const denied = guard(actor, { classes: ["wiring"], namedInstanceId });
+          const denied = guard(actor, { classes: ["wiring"], namedInstanceId, access: "builder" });
           if (denied) return denied;
           return json(await wiringOps(actor).remove_unit({ unitId }));
         }
         if (method === "PUT" && sub === "/binding") {
           const body = await readBody(req);
-          const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId });
+          const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId, access: "builder" });
           if (denied) return denied;
           return json(await wiringOps(actor).set_binding({ unitId, binding: body.binding ?? body }));
         }
         if (method === "PUT" && sub === "/settings") {
           const body = await readBody(req);
-          const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId });
+          const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId, access: "builder" });
           if (denied) return denied;
           return json(await wiringOps(actor).set_settings({ unitId, settings: body.settings ?? body }));
         }
       }
       if (path === "/api/overlay" && method === "GET") {
-        const denied = guard(actor, { classes: ["wiring"], namedInstanceId });
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId, access: "builder-read" });
         if (denied) return denied;
         return json(await wiringOps(actor).list_overlay());
       }
       if (path === "/api/overlay" && method === "POST") {
         const body = await readBody(req);
-        const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId });
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId, access: "builder" });
         if (denied) return denied;
         return json(await wiringOps(actor).add_overlay_component(body), 201);
       }
       const overlayMatch = path.match(/^\/api\/overlay\/(.+)$/);
       if (overlayMatch && method === "DELETE") {
-        const denied = guard(actor, { classes: ["wiring"], namedInstanceId });
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId, access: "builder" });
         if (denied) return denied;
         return json(await wiringOps(actor).remove_overlay_component({ componentId: decodeURIComponent(overlayMatch[1]) }));
       }
       if (path === "/api/templates/apply" && method === "POST") {
         const body = await readBody(req);
-        const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId });
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId, access: "builder" });
         if (denied) return denied;
         return json(await wiringOps(actor).apply_template(body));
       }
       if (path === "/api/templates/save" && method === "POST") {
         const body = await readBody(req);
-        const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId });
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId, access: "builder" });
         if (denied) return denied;
         return json(await wiringOps(actor).save_template(body), 201);
       }
       if (path === "/api/export" && method === "GET") {
-        const denied = guard(actor, { classes: ["wiring"], namedInstanceId });
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId, access: "builder-read" });
         if (denied) return denied;
         return json(await wiringOps(actor).export_dashboard());
       }
       if (path === "/api/import" && method === "POST") {
         const body = await readBody(req);
-        const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId });
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId, access: "builder" });
         if (denied) return denied;
         return json(await wiringOps(actor).import_dashboard(body));
       }
       if (path === "/api/doc" && method === "GET") {
-        const denied = guard(actor, { classes: ["wiring"], namedInstanceId });
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId, access: "builder-read" });
         if (denied) return denied;
         return json({ doc: actor.instance.grammarDoc });
       }
       if (path === "/api/doc" && method === "PUT") {
         const body = await readBody(req);
-        const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId });
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId, access: "builder" });
         if (denied) return denied;
         const doc = setDoc(actor, body.doc ?? body, "dashboard.put");
         return json({ doc, ...revisionOf(actor) });
       }
 
       if (path === "/api/theme" && method === "GET") {
-        const denied = guard(actor, { classes: ["wiring"], namedInstanceId });
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId, access: "builder-read" });
         if (denied) return denied;
         return json(themePayload(actor));
       }
       if (path === "/api/theme" && method === "PUT") {
         const body = await readBody(req);
-        const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId });
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId, access: "builder" });
         if (denied) return denied;
         return json(await setTheme(actor, body));
       }
       if (path === "/api/theme/preview" && method === "POST") {
         const body = await readBody(req);
-        const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId });
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId: body.instanceId || namedInstanceId, access: "builder-read" });
         if (denied) return denied;
         return json(await previewTheme(actor, body));
       }
@@ -3823,19 +3718,19 @@ ${hub ? selectorScript({ readonly: true }) : ""}
       }
       if (path === "/api/tasks" && method === "POST") {
         const body = await readBody(req);
-        const denied = guard(actor, { classes: ["task"], namedInstanceId: body.instanceId || namedInstanceId });
+        const denied = guard(actor, { classes: ["task"], namedInstanceId: body.instanceId || namedInstanceId, access: "write" });
         if (denied) return denied;
         return json({ task: await createTask(actor, body) }, 201);
       }
       const taskMatch = path.match(/^\/api\/tasks\/([^/]+)$/);
       if (taskMatch && method === "PATCH") {
         const body = await readBody(req);
-        const denied = guard(actor, { classes: ["task"], namedInstanceId: body.instanceId || namedInstanceId });
+        const denied = guard(actor, { classes: ["task"], namedInstanceId: body.instanceId || namedInstanceId, access: "write" });
         if (denied) return denied;
         return json({ task: await updateTask(actor, decodeURIComponent(taskMatch[1]), body) });
       }
       if (taskMatch && method === "DELETE") {
-        const denied = guard(actor, { classes: ["task"], namedInstanceId });
+        const denied = guard(actor, { classes: ["task"], namedInstanceId, access: "write" });
         if (denied) return denied;
         const id = decodeURIComponent(taskMatch[1]);
         actor.instance.tasks = actor.instance.tasks.filter((t) => t.id !== id);
@@ -3860,7 +3755,7 @@ ${hub ? selectorScript({ readonly: true }) : ""}
       }
       if (path === "/api/tokens" && method === "POST") {
         const body = await readBody(req);
-        const denied = guard(actor, { namedInstanceId: body.instanceId || namedInstanceId });
+        const denied = guard(actor, { namedInstanceId: body.instanceId || namedInstanceId, access: "write" });
         if (denied) return denied;
         if (!["task", "wiring"].includes(body.class)) {
           return json({ error: "class must be task or wiring" }, 400);
@@ -3889,7 +3784,7 @@ ${hub ? selectorScript({ readonly: true }) : ""}
       const rotateMatch = path.match(/^\/api\/tokens\/([^/]+)\/rotate$/);
       if (rotateMatch && method === "POST") {
         const body = await readBody(req);
-        const denied = guard(actor, { namedInstanceId: body.instanceId || namedInstanceId });
+        const denied = guard(actor, { namedInstanceId: body.instanceId || namedInstanceId, access: "write" });
         if (denied) return denied;
         const old = actor.instance.tokens.find((t) => t.id === decodeURIComponent(rotateMatch[1]));
         if (!old) return json({ error: "no such token" }, 404);
@@ -3924,7 +3819,7 @@ ${hub ? selectorScript({ readonly: true }) : ""}
       }
       const tokenMatch = path.match(/^\/api\/tokens\/([^/]+)$/);
       if (tokenMatch && method === "DELETE") {
-        const denied = guard(actor, { namedInstanceId });
+        const denied = guard(actor, { namedInstanceId, access: "write" });
         if (denied) return denied;
         const token = actor.instance.tokens.find((t) => t.id === decodeURIComponent(tokenMatch[1]));
         if (!token) return json({ error: "no such token" }, 404);
@@ -3941,7 +3836,7 @@ ${hub ? selectorScript({ readonly: true }) : ""}
 
       if (path === "/api/public-view" && method === "POST") {
         const body = await readBody(req);
-        const denied = guard(actor, { namedInstanceId: body.instanceId || namedInstanceId });
+        const denied = guard(actor, { namedInstanceId: body.instanceId || namedInstanceId, access: "write" });
         if (denied) return denied;
         actor.instance.publicView = Boolean(body.enabled);
         record(actor, "public_view.set", { enabled: actor.instance.publicView });
@@ -3949,7 +3844,7 @@ ${hub ? selectorScript({ readonly: true }) : ""}
       }
 
       if (path === "/api/providers" && method === "GET") {
-        const denied = guard(actor, { classes: ["wiring"], namedInstanceId });
+        const denied = guard(actor, { classes: ["wiring"], namedInstanceId, access: "builder-read" });
         if (denied) return denied;
         return json({ providers: listProviders(actor.instance, env) });
       }
@@ -3958,7 +3853,7 @@ ${hub ? selectorScript({ readonly: true }) : ""}
         // session-only credential-ref ingestion. refs only: a raw secret,
         // username, or password in the body is refused, never stored.
         const body = await readBody(req);
-        const denied = guard(actor, { namedInstanceId: body.instanceId || namedInstanceId });
+        const denied = guard(actor, { namedInstanceId: body.instanceId || namedInstanceId, access: "builder" });
         if (denied) return denied;
         const providerId = decodeURIComponent(providerSetupMatch[1]);
         const provider = PROVIDERS[providerId];
@@ -4017,33 +3912,22 @@ ${hub ? selectorScript({ readonly: true }) : ""}
           instance: providerState(actor.instance, providerId, env) });
       }
 
-      if (path === "/api/change-passcode" && method === "POST") {
+      if (path === "/api/change-unlock-secret" && method === "POST") {
         const body = await readBody(req);
-        const denied = guard(actor, { namedInstanceId: body.instanceId || namedInstanceId });
+        const denied = guard(actor, { namedInstanceId: body.instanceId || namedInstanceId, access: "write" });
         if (denied) return denied;
-        const passcode = String(body.passcode || "");
-        if (passcode.length < 8) return json({ error: "passcode must be at least 8 characters" }, 400);
-        if (actor.instance.encrypted) {
-          const key = actor.session.instanceKeyRaw;
-          if (!key) return json({ error: "log in with your passcode first so the instance key can be re-wrapped" }, 409);
-          actor.instance.wrappedKeys.passphrase =
-            await wrapInstanceKeyForPasscode(key, passcode);
+        const secret = String(body.secret || body.passcode || "");
+        if (secret.length < 8) return json({ error: "unlock secret must be at least 8 characters" }, 400);
+        if (!actor.instance.encrypted) {
+          return json({ error: "instance is not encrypted; no unlock secret to change" }, 400);
         }
-        actor.instance.passcodeVerifier = await makePasscodeVerifier(passcode);
-        record(actor, "passcode.change", {});
+        const key = actor.session.instanceKeyRaw;
+        if (!key) return json({ error: "unlock first (/unlock) so the instance key can be re-wrapped" }, 409);
+        actor.instance.wrappedKeys.passphrase =
+          await wrapInstanceKeyForPasscode(key, secret);
+        actor.instance.passcodeVerifier = await makePasscodeVerifier(secret);
+        record(actor, "unlock.secret.change", {});
         return json({ ok: true });
-      }
-
-      if (path === "/api/auth-bridge" && method === "POST") {
-        const body = await readBody(req);
-        const denied = guard(actor, { namedInstanceId: body.instanceId || namedInstanceId });
-        if (denied) return denied;
-        if (!actor.instance.authBridge) {
-          return json({ error: "no auth bridge configured on this instance" }, 400);
-        }
-        actor.instance.authBridge.enabled = Boolean(body.enabled);
-        record(actor, "auth_bridge.set", { enabled: actor.instance.authBridge.enabled });
-        return json({ ok: true, enabled: actor.instance.authBridge.enabled });
       }
 
       // dispatch parity: session-gated proxy to the tasks api with the
@@ -4051,7 +3935,7 @@ ${hub ? selectorScript({ readonly: true }) : ""}
       // carries task id + instruction length, never the instruction.
       if (path === "/api/dispatch" && method === "POST") {
         const body = await readBody(req);
-        const denied = guard(actor, { namedInstanceId: body.instanceId || namedInstanceId });
+        const denied = guard(actor, { namedInstanceId: body.instanceId || namedInstanceId, access: "write" });
         if (denied) return denied;
         const bridge = env.TASKS_BRIDGE_TOKEN || "";
         if (!bridge) return json({ error: "dispatch not configured" }, 503);
@@ -4141,7 +4025,9 @@ if (import.meta.main) {
 
   if (args[0] === "provision") {
     // manual provisioning only: bun src/server.js provision <username> [--unencrypted] [--public] [--agent-key]
-    // passcode comes from PASSCODE env so it stays out of shell history where possible.
+    // unlock secret comes from PASSCODE env (name kept for operator
+    // muscle memory) so it stays out of shell history where possible.
+    // identity is the IdP; this secret only unwraps encrypted content.
     const username = args[1];
     const passcode = process.env.PASSCODE;
     if (!username || !passcode) {
@@ -4173,7 +4059,7 @@ if (import.meta.main) {
     console.log(`provisioned oz (${instance.id}) unencrypted publicView=true units=${instance.grammarDoc.panes[0].units.length}`);
   } else if (args[0] === "provision-oz-preview") {
     // preview-host oz tenant for parity signoff vs live data: same
-    // doc/providers/auth bridge, public view OFF (login-only).
+    // doc/providers, public view OFF (login-only).
     const passcode = process.env.BOOTSTRAP_PASSCODE;
     if (!passcode) { console.error("usage: BOOTSTRAP_PASSCODE=... bun src/server.js provision-oz-preview"); process.exit(1); }
     if (store.getByUsername("oz")) { console.log("oz already provisioned; leaving store untouched"); process.exit(0); }
@@ -4246,7 +4132,7 @@ if (import.meta.main) {
       const seeded = await seedDemo(store);
       console.log("demo seeded:", JSON.stringify(seeded, null, 2));
     }
-    const app = await createApp({ store, rpId: process.env.PASSKEY_RP_ID || null, origin: process.env.PASSKEY_ORIGIN || null });
+    const app = await createApp({ store, origin: process.env.PUBLIC_ORIGIN || null });
     const port = Number(process.env.PORT || 8787);
     const hostname = process.env.HOST || "127.0.0.1";
     Bun.serve({ port, hostname, fetch: app.fetch });

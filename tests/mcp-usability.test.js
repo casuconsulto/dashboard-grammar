@@ -14,6 +14,10 @@ import { MCP_TOOLS, ERROR_CATALOG } from "../src/mcp.js";
 import { encryptContent } from "../src/crypto.js";
 import { resetDemoTrial, mintDemoTrialTokens } from "../src/demo-trial.js";
 import { seedDemo } from "../demo/seed.js";
+import { makeSyntheticIdp, loginAs, TEST_CLIENT } from "./oidc-helper.js";
+const csrfByCookie = new Map();
+let idp;
+
 
 let store, app, demo, other, demoKeyRaw, wiring, task;
 
@@ -21,14 +25,18 @@ function req(path, { method = "GET", body, cookie, token } = {}) {
   const headers = {};
   if (body !== undefined) headers["content-type"] = "application/json";
   if (cookie) headers.cookie = cookie;
+  if (cookie && csrfByCookie.has(cookie)) headers["x-csrf-token"] = csrfByCookie.get(cookie);
   if (token) headers.authorization = `Bearer ${token}`;
   return app.fetch(new Request(`http://localhost${path}`, {
     method, headers, body: body !== undefined ? JSON.stringify(body) : undefined,
   }));
 }
 async function login(username, passcode) {
-  const res = await req("/login", { method: "POST", body: { username, passcode } });
-  return (res.headers.get("set-cookie") || "").split(";")[0];
+  idp.register(username, idp.memberScopes(store, username), ["member"]);
+  const { cookie, csrf } = await loginAs(app, idp, username,
+    { unlockSecret: passcode });
+  csrfByCookie.set(cookie, csrf);
+  return cookie;
 }
 async function mint(cookie, cls) {
   const res = await req("/api/tokens", { method: "POST", cookie, body: { class: cls, label: "test" } });
@@ -69,7 +77,8 @@ beforeAll(async () => {
     username: "other", passcode: "other-passcode-1234", encrypted: true,
   });
   other = o.instance;
-  app = await createApp({ store, docsPath: "/nonexistent-support.md" });
+  idp = await makeSyntheticIdp();
+  app = await createApp({ store, docsPath: "/nonexistent-support.md", fetchImpl: idp.fetchImpl, oidc: { ...TEST_CLIENT } });
   const cookie = await login("demo", "demo-passcode-1234");
   wiring = await mint(cookie, "wiring");
   task = await mint(cookie, "task");
